@@ -1,6 +1,6 @@
 # 單股分析
 
-本資料夾是 D-stock 個股 C0 收盤估計工具。根目錄主要入口 `1_執行個股分析與產生報告.cmd` 以同一份已發布快照產生 H1 與 H63 兩份收盤估計報告（`--both-horizons`），並顯示實際產生的 PDF／JSON 路徑。
+本資料夾是 D-stock 個股報告工具。根目錄主要入口 `1_執行個股分析與產生報告.cmd` 以同一份已發布快照產生 H1（下一交易日收盤估計）與 H63（三個月相對強弱，見「H63 三個月相對強弱」一節）兩份報告（`--both-horizons`），並顯示實際產生的 PDF／JSON 路徑。
 
 - 雙擊入口：`1_執行個股分析與產生報告.cmd`（H1＋H63）。`RUN_SINGLE_STOCK_3M_ANALYSIS.cmd` 只產生 H63、`RUN_SINGLE_STOCK_TOMORROW_OPEN.cmd` 只產生 H1；檔名中的「3M」「TOMORROW_OPEN」是相容名稱，現在代表「訊號收盤至同市場第 63／第 1 個交易日收盤」，不是舊的三個月模型或次日開盤模型。`07_D-stock個股報告.cmd` 只轉呼叫唯一的 `1_*.cmd`。
 - 生產程式：`src\run_single_stock_entry.py`（只分派 H1／H63）→ `src\tw_single_stock_c0.py`；讀取層為 `src\stock_data_sources.py`、`src\published_single_stock_projection.py`、`src\stock_query_projection.py`；模型、輸入驗證與 forward 帳本在 `D:\stock\programs\shared`（`stock_daily_contract.py`、`stock_daily_linear.py`、`stock_daily_forward.py`）。

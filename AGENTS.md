@@ -28,9 +28,9 @@
 | 一般使用者選單 | `D:\stock\programs\STOCK_TOOLS.cmd` |
 | MIX 全市場正式分析 | `D:\MIX All\02_MIX_ALL正式報告.cmd` |
 | Central owner 手動更新 | `D:\TWStockData\services\market_update\一鍵更新.cmd` |
-| Central receipt 唯讀驗證 | `D:\stock\programs\shared_data_management\VERIFY_SHARED_DATA_RECEIPT.cmd` |
-| D-stock 單股三個月 | `D:\stock\programs\single_stock_analysis\tools\RUN_SINGLE_STOCK_3M_ANALYSIS.cmd` |
-| D-stock 單股次日開盤 | `D:\stock\programs\single_stock_analysis\tools\RUN_SINGLE_STOCK_TOMORROW_OPEN.cmd` |
+| 跨系統唯讀驗收（含 Central 目前資料） | `D:\stock\programs\cross_system_validation\RUN_ACCEPTANCE_CHECKS.cmd --structure-only` |
+| D-stock 單股 H63 三個月相對強弱 | `D:\stock\programs\single_stock_analysis\tools\RUN_SINGLE_STOCK_3M_ANALYSIS.cmd` |
+| D-stock 單股 H1 下一交易日收盤估計 | `D:\stock\programs\single_stock_analysis\tools\RUN_SINGLE_STOCK_TOMORROW_OPEN.cmd` |
 | Telegram 個股 Bot | `D:\stock\programs\telegram_report_delivery\RUN_COMMAND_BOT.cmd` |
 | Telegram MIX 報告傳送 | `D:\stock\programs\telegram_report_delivery\RUN_SEND_MIX_REPORT.cmd` |
 | Telegram 08:00 定義唯讀檢查 | `D:\stock\programs\telegram_report_delivery\SHOW_MIX_WEEKDAY_0800_TASK.cmd` |

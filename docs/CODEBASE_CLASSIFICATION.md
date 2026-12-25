@@ -1,7 +1,7 @@
 # D:\stock 程式碼責任分類
 
 本分類以 2026-08-30 工作區實際存在的目錄為準，並依 2026-10-27 納入 Git 的
-`TWNextDayTop10` 與開盤前版 H1 程式補登。全市場分析與中央資料不是 D-stock
+`TWNextDayTop10` 與開盤前版 H1 程式、2026-11-02 部署的 H63 U7 程式補登。全市場分析與中央資料不是 D-stock
 內部程式；它們的 owner 分別是 `D:\MIX All` 與 `D:\TWStockData`。分類文件不授權
 搬移、刪除或重新啟用退役內容。
 
@@ -25,7 +25,7 @@
 
 | 路徑 | 分類 | 邊界 |
 |---|---|---|
-| `programs\single_stock_analysis\src` | `analysis`／`data`／`reporting` | 個股三個月與次日開盤；只讀中央資料契約 |
+| `programs\single_stock_analysis\src` | `analysis`／`data`／`reporting` | 個股 H1 收盤估計與 H63 三個月相對強弱；只讀中央資料契約 |
 | `programs\single_stock_analysis\tools` | `runtime`／`research` | 個股執行、稽核與研究快取工具 |
 | `programs\single_stock_analysis\tests` | `tests` | 個股模型、PIT、報告與來源契約測試 |
 | `programs\telegram_report_delivery` | `delivery`／`runtime` | Bot、MIX 報告傳送、狀態與排程定義 |
@@ -57,6 +57,8 @@ Telegram 只處理既有成品，主要入口為 `RUN_COMMAND_BOT.cmd`、
 | `programs\shared` | `data`／`runtime` | 共用資料路徑、中央讀取介面、來源轉接與環境偵測 |
 | `programs\shared\stock_daily_preopen*.py`、`RUN_PREOPEN_DAILY.cmd` | `analysis`／`runtime` | 開盤前版 H1 模型（ADR-0008，與 C0 並行）；只讀中央資料，寫入 `D:\TWStockData\program_data\stock_daily_preopen`；消費端只用 `stock_daily_preopen_reader.py` 唯讀取用 |
 | `programs\shared\preopen_schedule` | `runtime` | 開盤前版每日排程定義與註冊／移除工具；註冊需 `-Register -ConfirmRegister`；`RUN_CENTRAL_UPDATE.ps1` 只供排程呼叫外部 `D:\TWStockUpdater` 更新中央資料，中央資料所有權仍屬 `D:\TWStockData` |
+| `programs\shared\stock_h63_xs*.py`、`RUN_H63_XS_DAILY.cmd` | `analysis`／`runtime` | H63 U7 三個月相對強弱模型（ADR-0009）；只讀中央資料，寫入 `D:\TWStockData\program_data\stock_h63_xs`；單股只用 `stock_h63_xs_reader.py` 唯讀取用 |
+| `programs\shared\h63_xs_schedule` | `runtime` | H63 U7 每日排程定義與註冊／移除工具；註冊需 `-Register -ConfirmRegister` |
 | `programs\shared_data_management` | `data`／`governance` | Central receipt、owner seal 與路徑完整性驗證 |
 | `programs\environment_setup` | `runtime` | Python 與 Windows 環境；`sources` 只保存外部 GitHub 來源分類說明，不下載 |
 | `programs\cross_system_validation` | `governance`／`tests` | 只讀跨系統 acceptance source 與 contract checks |
@@ -79,7 +81,9 @@ D:\stock\programs\telegram_report_delivery
 
 開盤前版 H1 產製端（`programs\shared\stock_daily_preopen.py`）同樣只讀中央資料，
 寫入 `D:\TWStockData\program_data\stock_daily_preopen`；`TWNextDayTop10`、單股與
-MIX 透過唯讀 reader 取用 H1，快照不可用或過期時回退 C0 並標示原因。
+MIX 透過唯讀 reader 取用 H1；Top10 與單股遇到較舊但可用的快照會沿用並註記，快照
+不可用時才回退 C0 並標示原因。H63 U7 產製端（`programs\shared\stock_h63_xs.py`）也只讀
+中央資料，寫入 `D:\TWStockData\program_data\stock_h63_xs`，只供單股 H63 顯示。
 
 `D:\stock\config\shared_data_paths.json` 只登錄中央資料路徑；不得把根目錄本機
 複本當成正式資料。`D:\stock\.venv` 是仍被 Telegram 服務使用的執行環境；

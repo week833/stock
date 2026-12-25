@@ -43,7 +43,7 @@ D:\stock\programs\VERIFY_STABLE_PROGRAM_PATHS.cmd
 
 ### `programs\single_stock_analysis`
 
-負責 D-stock 個股三個月與次日開盤分析。一般入口為：
+負責 D-stock 個股 H1（下一交易日收盤估計）與 H63（三個月相對強弱）報告。一般入口為：
 
 ```text
 programs\single_stock_analysis\1_執行個股分析與產生報告.cmd
@@ -99,6 +99,23 @@ predict。`INSTALL_PREOPEN_SCHEDULE.ps1` 預設只列出計畫，註冊需
 詳細說明見 `programs\shared\README.md` 與
 `docs\decisions\ADR-0008-stock-daily-preopen-parallel-model.md`。
 
+H63 U7 三個月相對強弱模型（ADR-0009）也位於此資料夾：產製端 `stock_h63_xs.py`
+（supplement-build、train、predict、settle、review、daily、status、rollback）只讀中央
+資料，寫入 `D:\TWStockData\program_data\stock_h63_xs`；單股只透過唯讀 API
+`stock_h63_xs_reader.py` 取用。每日入口與排程工具為：
+
+```text
+programs\shared\RUN_H63_XS_DAILY.cmd
+programs\shared\h63_xs_schedule\INSTALL_H63_XS_SCHEDULE.ps1
+programs\shared\h63_xs_schedule\REMOVE_H63_XS_SCHEDULE.ps1
+programs\shared\h63_xs_schedule\H63_XS_SCHEDULE_DEFINITION.json
+```
+
+`RUN_H63_XS_DAILY.cmd` 一次完成結算、到期才做的斜率重擬、當日全市場快照（同時是
+前瞻紀錄）與檢討。`INSTALL_H63_XS_SCHEDULE.ps1` 預設只列出計畫，註冊需
+`-Register -ConfirmRegister`。詳細說明見 `programs\shared\README.md` 與
+`docs\decisions\ADR-0009-h63-u7-cross-sectional-parallel-model.md`。
+
 ### `programs\shared_data_management`
 
 負責中央共用資料 receipt、owner seal 與路徑完整性驗證。主要入口為：
@@ -108,6 +125,9 @@ programs\shared_data_management\VERIFY_SHARED_DATA_RECEIPT.cmd
 programs\shared_data_management\VERIFY_SHARED_REFERENCE_DATA.ps1
 programs\shared_data_management\RUN_MIGRATION.cmd
 ```
+
+`VERIFY_SHARED_DATA_RECEIPT.cmd` 只驗證舊版 v1 receipt；Central 目前資料改由
+`programs\cross_system_validation\RUN_ACCEPTANCE_CHECKS.cmd` 驗證。
 
 正式原始資料唯一根目錄是 `D:\TWStockData\shared_market_data`；migration 名稱只
 保留相容性用途時，仍須以目前驗證腳本的實際行為為準，不可當成日常搬移工具。
@@ -147,7 +167,8 @@ Central、MIX、單股、Telegram 與保留證據，不啟動分析、不呼叫 
 
 位於 `D:\stock\TWNextDayTop10`，不在 `programs` 之下。負責次日 Top10 報告：H1 是
 調整後收盤到同市場下一交易日收盤的方向與報酬；預設 `--model-source auto`，開盤前版
-快照可用且新鮮時使用開盤前版，否則以 C0 為基準並在報告標示原因。入口為：
+快照可用時使用開盤前版（較舊的快照沿用並註記），不可用時以 C0 為基準並在報告標示
+原因。入口為：
 
 ```text
 D:\stock\一鍵次日Top10.cmd
@@ -172,6 +193,7 @@ Excel 另複製一份到 `TWNextDayTop10\data\reports\<日期>.xlsx` 並由入�
 | `D:\TWStockData\program_data\dstock_single` | D-stock 個股報告、快取與狀態 |
 | `D:\TWStockData\program_data\tw_nextday_top10` | 次日 Top10 的 JSON、CSV、Excel、HTML 與 manifest |
 | `D:\TWStockData\program_data\stock_daily_preopen` | 開盤前版 H1 的模型指標、快照與前瞻帳冊 |
+| `D:\TWStockData\program_data\stock_h63_xs` | H63 U7 的模型指標、價格補充檔、每日快照與前瞻紀錄 |
 | `D:\MIX All` | 全市場分析、正式報告與 MIX 模型流程 |
 | `D:\stock\GitHub` | 外部 GitHub 安裝／研究工作區，保留原狀 |
 | `D:\stock\GPTlogic` | 方法研究與快照，不是正式推薦輸入 |
