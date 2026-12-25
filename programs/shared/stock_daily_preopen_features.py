@@ -11,6 +11,8 @@ Labels y_H = adj_close[t+H] / adj_close[t] - 1 on the exact H-th TW session (NaN
 """
 from __future__ import annotations
 
+import datetime as dt
+
 import numpy as np
 import pandas as pd
 
@@ -19,6 +21,9 @@ US10Y_SCALE = 4.136000156402588  # median us10y level of the research snapshot (
 INSTS_US = ["us_sp500", "us_nasdaq", "us_semiconductor", "us_dow", "us_technology", "us_financials", "us10y", "wti", "gold"]
 INSTS_FX = ["usd_twd", "usd_jpy", "usd_krw"]
 INSTS_ASIA = ["jp_nikkei225", "kr_kospi", "kr_kosdaq"]
+_VINTAGE_ATTR = "preopen_global_vintages.v1"
+_CLOCKED_GLOBAL = frozenset(("wti", "gold"))
+_TAIPEI = dt.timezone(dt.timedelta(hours=8))
 
 
 def wide(df, col, dates, stocks):
@@ -32,6 +37,120 @@ def rolling_mean(x, n, minp=None):
 
 def rolling_std(x, n, minp=None):
     return x.rolling(n, min_periods=minp or max(2, int(n * 0.8))).std()
+
+
+def _vintage_clock(value):
+    try:
+        stamp = dt.datetime.fromisoformat(value)
+        return stamp.astimezone(dt.timezone.utc) if stamp.utcoffset() is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _vintage_levels(context, instrument, dates, next_date, cut, cut_pre):
+    """Select distinct business dates from the versions visible at each cutoff."""
+    result = np.full((len(dates), 5), np.nan, dtype="float64")
+    read_at = _vintage_clock(context.get("read_at"))
+    rows = (context.get("versions") or {}).get(instrument, ())
+    events = []
+    if read_at is not None:
+        for row in rows:
+            try:
+                known, version = _vintage_clock(row["known_by"]), _vintage_clock(row["version_at"])
+                day = dt.date.fromisoformat(row["date"]).toordinal()
+                if (known is not None and version is not None and version <= known <= read_at
+                        and row["field"] in {"adj_close", "close"}
+                        and type(row["value"]) in {int, float} and np.isfinite(row["value"])):
+                    events.append((known, version, day, row))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+    events.sort(key=lambda event: event[:3])
+    days = np.array(sorted({event[2] for event in events}), dtype="int64")
+    positions = {int(day): pos for pos, day in enumerate(days)}
+    values = np.full(len(days), np.nan, dtype="float64")
+    latest = [None] * len(days)
+    cursor, last = 0, None
+    cutoffs = [min(read_at, dt.datetime.combine(day.date(), dt.time(8, 30), _TAIPEI))
+               for day in pd.DatetimeIndex(next_date)] if read_at is not None else []
+    for sample in sorted(range(len(cutoffs)), key=cutoffs.__getitem__):
+        decision = cutoffs[sample]
+        while cursor < len(events) and events[cursor][0] <= decision:
+            _known, version, day, row = events[cursor]
+            pos = positions[day]
+            old = latest[pos]
+            if old is None or old[0] < version:
+                latest[pos], values[pos] = (version, row), row["value"]
+            elif old[0] == version and old[1] is not None and (
+                    old[1]["field"], old[1]["value"]) != (row["field"], row["value"]):
+                latest[pos], values[pos] = (version, None), np.nan
+            cursor += 1
+        valid = np.flatnonzero(np.isfinite(values))
+        available_days = days[valid]
+        close_pos = available_days.searchsorted(cut.iloc[sample].date().toordinal(), side="right") - 1
+        pre_pos = available_days.searchsorted(cut_pre.iloc[sample].date().toordinal(), side="right") - 1
+        picks = (close_pos, close_pos - 1, close_pos - 5, close_pos - 20, pre_pos)
+        for slot, idx in enumerate(picks):
+            if idx >= 0:
+                result[sample, slot] = values[valid[idx]]
+        if sample == len(dates) - 1:
+            last = {"decision_at": decision.astimezone(dt.timezone.utc).isoformat(),
+                    "close": latest[valid[close_pos]][1] if close_pos >= 0 else None,
+                    "preopen": latest[valid[pre_pos]][1] if pre_pos >= 0 else None}
+    diagnostic = context.get("diagnostic")
+    if isinstance(diagnostic, dict):
+        diagnostic.setdefault("selection", {})[instrument] = {
+            "samples": len(dates), "known_version_candidates": len(events),
+            "unknown_close_samples": int(np.isnan(result[:, 0]).sum()),
+            "unknown_preopen_samples": int(np.isnan(result[:, 4]).sum()),
+            "last": last}
+    return [pd.Series(result[:, col], index=dates) for col in range(5)]
+
+
+def _global_features(g, dates, next_date, us10y_scale=US10Y_SCALE):
+    # Keep diagnostics connected to the original provenance, outside pandas copies.
+    context = g.attrs.get(_VINTAGE_ATTR) if _VINTAGE_ATTR in g.attrs else None
+    clocked = _VINTAGE_ATTR in g.attrs
+    if clocked and (not isinstance(context, dict) or context.get("schema") != _VINTAGE_ATTR):
+        context = {}
+    g = pd.DataFrame(g, copy=False)
+    g.attrs = {}
+    g = g.sort_index()
+
+    def nth_back(series, cut, n):
+        s = series.dropna()
+        idx = s.index.searchsorted(cut.values, side="right") - 1 - n
+        return pd.Series(np.where(idx >= 0, s.to_numpy()[np.clip(idx, 0, None)], np.nan), index=cut.index)
+
+    G = pd.DataFrame(index=dates)
+    cut_close_us = pd.Series(dates - pd.Timedelta(days=1), index=dates)
+    cut_close_asia = pd.Series(dates, index=dates)
+    cut_pre = pd.Series(pd.DatetimeIndex(next_date.values) - pd.Timedelta(days=1), index=dates)
+    for inst in INSTS_US + INSTS_FX + INSTS_ASIA:
+        if inst not in g.columns:
+            continue
+        cut = cut_close_asia if inst in INSTS_ASIA else cut_close_us
+        if clocked and inst in _CLOCKED_GLOBAL:
+            lvl, back1, back5, back20, lvl_pre = _vintage_levels(context, inst, dates, next_date, cut, cut_pre)
+        else:
+            s = g[inst]
+            lvl, back1, back5, back20 = (nth_back(s, cut, n) for n in (0, 1, 5, 20))
+            lvl_pre = nth_back(s, cut_pre, 0) if inst in INSTS_US + INSTS_FX else None
+        G[f"g_{inst}_r1"] = lvl / back1 - 1
+        G[f"g_{inst}_r5"] = lvl / back5 - 1
+        G[f"g_{inst}_r20"] = lvl / back20 - 1
+        if inst in INSTS_US + INSTS_FX:
+            G[f"on_{inst}"] = lvl_pre / lvl - 1
+            if clocked and inst in _CLOCKED_GLOBAL:
+                # Suspended (handoff 2026-11-15, plan A): on the clocked production read path on_wti / on_gold
+                # are the constant 0.0 in training and in prediction, so a refit can never split on them.
+                # Not NaN: sklearn 1.9.0 HistGradientBoosting cannot fit a feature that is missing in every row.
+                G[f"on_{inst}"] = 0.0
+    for c in [c for c in G.columns if c.startswith(("g_us10y", "on_us10y"))]:
+        G[c] = G[c] * us10y_scale
+    if clocked and isinstance(context.get("diagnostic"), dict):
+        context["diagnostic"]["suspended_overnight_features"] = {
+            f"on_{inst}": 0.0 for inst in INSTS_US if inst in _CLOCKED_GLOBAL and inst in g.columns}
+    return G.replace([np.inf, -np.inf], np.nan)
 
 
 def build_panel(px, ch, rv, info, g, next_session=None, us10y_scale=US10Y_SCALE, min_hist=120, log=None):
@@ -219,41 +338,10 @@ def build_panel(px, ch, rv, info, g, next_session=None, us10y_scale=US10Y_SCALE,
         F[f"rel_ind_r{k}"] = F[f"r{k}"] - ind_mean
     log("context features done")
 
-    g = g.sort_index()
     cal = pd.Series(dates, index=dates)
     next_date = cal.shift(-1)
     next_date.iloc[-1] = pd.Timestamp(next_session) if next_session is not None else dates[-1] + pd.offsets.BDay(1)
-
-    def level_asof(series, cut):
-        s = series.dropna()
-        idx = s.index.searchsorted(cut.values, side="right") - 1
-        out = np.where(idx >= 0, s.to_numpy()[np.clip(idx, 0, None)], np.nan)
-        return pd.Series(out, index=cut.index)
-
-    def nth_back(series, cut, n):
-        s = series.dropna()
-        idx = s.index.searchsorted(cut.values, side="right") - 1 - n
-        return pd.Series(np.where(idx >= 0, s.to_numpy()[np.clip(idx, 0, None)], np.nan), index=cut.index)
-
-    G = pd.DataFrame(index=dates)
-    cut_close_us = pd.Series(dates - pd.Timedelta(days=1), index=dates)
-    cut_close_asia = pd.Series(dates, index=dates)
-    cut_pre = pd.Series(pd.DatetimeIndex(next_date.values) - pd.Timedelta(days=1), index=dates)
-    for inst in INSTS_US + INSTS_FX + INSTS_ASIA:
-        if inst not in g.columns:
-            continue
-        s = g[inst]
-        cut = cut_close_asia if inst in INSTS_ASIA else cut_close_us
-        lvl = level_asof(s, cut)
-        G[f"g_{inst}_r1"] = lvl / nth_back(s, cut, 1) - 1
-        G[f"g_{inst}_r5"] = lvl / nth_back(s, cut, 5) - 1
-        G[f"g_{inst}_r20"] = lvl / nth_back(s, cut, 20) - 1
-        if inst in INSTS_US + INSTS_FX:
-            lvl_pre = level_asof(s, cut_pre)
-            G[f"on_{inst}"] = lvl_pre / lvl - 1
-    for c in [c for c in G.columns if c.startswith(("g_us10y", "on_us10y"))]:
-        G[c] = G[c] * us10y_scale
-    G = G.replace([np.inf, -np.inf], np.nan)
+    G = _global_features(g, dates, next_date, us10y_scale)
     log("global features done")
 
     Y = {}

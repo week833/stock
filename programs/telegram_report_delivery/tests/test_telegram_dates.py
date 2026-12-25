@@ -150,12 +150,16 @@ def test_mix_published_dates_compare_by_value():
 
 def test_mix_bundle_from_compact_status_dates_is_identical_and_shows_yyyymmdd(tmp_path, monkeypatch):
     # The MIX sender now reads the C0 pointer/manifest/payload chain (no central status files);
-    # its own dates may be written in either spelling and are compared by value.
+    # its own dates may be written in either spelling and are compared by value.  The summary lists only the
+    # H1 Top10; the report's own data day is shown in the attachment caption and kept in the dedup text.
     import test_mix_report_sender as fixtures
 
     paths, _ = fixtures.make_c0_fixture(tmp_path / "iso", monkeypatch)
     iso = mix.load_mix_bundle(paths)
-    assert "報告資料日：20260821" in iso.summary_text
+    caption = mix._attachment_caption(iso.attachments[0], iso)
+    for text in (caption, iso.summary_key_text):
+        assert "報告資料日：20260821" in text
+        assert "2026-08-2" not in text
     assert "2026-08-2" not in iso.summary_text
 
     def compact(document):
@@ -165,7 +169,8 @@ def test_mix_bundle_from_compact_status_dates_is_identical_and_shows_yyyymmdd(tm
                                         manifest_update=compact, payload_update=compact)
     bundle = mix.load_mix_bundle(paths)
     assert bundle.expected_asof == "2026-08-21"  # state keys stay ISO
-    assert "報告資料日：20260821" in bundle.summary_text
+    assert mix._attachment_caption(bundle.attachments[0], bundle) == caption
+    assert (bundle.summary_text, bundle.summary_key_text) == (iso.summary_text, iso.summary_key_text)
     # the current data day in the other spelling is the same day, not a newer one
     fixtures.use_current(monkeypatch, asof="20260821")
     assert "newer_data_available" not in [item["code"] for item in mix.load_mix_bundle(paths).version_labels]

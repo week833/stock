@@ -30,7 +30,7 @@
 | `programs\single_stock_analysis\tests` | `tests` | 個股模型、PIT、報告與來源契約測試 |
 | `programs\telegram_report_delivery` | `delivery`／`runtime` | Bot、MIX 報告傳送、狀態與排程定義 |
 | `programs\telegram_report_delivery\tests` | `tests` | 傳送與服務契約測試 |
-| `TWNextDayTop10` | `analysis`／`reporting`／`runtime` | 次日 Top10；只推論共用已採納模型，不下載、不訓練；報告產物寫入 `D:\TWStockData\program_data\tw_nextday_top10`（Excel 另複製到 `TWNextDayTop10\data\reports\<日期>.xlsx`），另寫入共用 C0 前瞻帳冊 `D:\TWStockData\program_data\stock_daily_c0\state\forward.sqlite3` |
+| `TWNextDayTop10` | `analysis`／`reporting`／`runtime` | 次日 Top10；只推論共用已採納模型，不下載、不訓練；報告寫入 `D:\TWStockData\report\次日Top10`（根層是 `<日期>.xlsx`，其餘在 `完整報告`），另寫入共用 C0 前瞻帳冊 `D:\TWStockData\program_data\stock_daily_c0\state\forward.sqlite3` |
 | `TWNextDayTop10\tests` | `tests` | Top10 讀取完整性、開盤前版模型來源、各市場資料日與報告比較測試 |
 
 個股固定入口為：
@@ -81,8 +81,8 @@ D:\stock\programs\telegram_report_delivery
 
 開盤前版 H1 產製端（`programs\shared\stock_daily_preopen.py`）同樣只讀中央資料，
 寫入 `D:\TWStockData\program_data\stock_daily_preopen`；`TWNextDayTop10`、單股與
-MIX 透過唯讀 reader 取用 H1；Top10 與單股遇到較舊但可用的快照會沿用並註記，快照
-不可用時才回退 C0 並標示原因。H63 U7 產製端（`programs\shared\stock_h63_xs.py`）也只讀
+MIX 透過唯讀 reader 取用 H1。快照較舊時照常產生報告：Top10 沿用並註記，單股改用 C0、
+舊快照只列為歷史查核；快照不可用時都回退 C0 並標示原因。H63 U7 產製端（`programs\shared\stock_h63_xs.py`）也只讀
 中央資料，寫入 `D:\TWStockData\program_data\stock_h63_xs`，只供單股 H63 顯示。
 
 `D:\stock\config\shared_data_paths.json` 只登錄中央資料路徑；不得把根目錄本機

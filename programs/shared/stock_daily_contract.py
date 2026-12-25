@@ -8,10 +8,13 @@ import importlib.util
 import json
 import math
 import os
+import re
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 
 DEFAULT_POLICY_MODULE = Path(r"D:\TWStockData\services\market_update\daily_policy.py")
+_C0_SHARED_MARKET_ROOT = Path(r"D:\TWStockData\shared_market_data")
 _POLICY_MODULES = {}
 DATA_TIME_SCHEMA = "stock-daily-data-time-v1"
 _TAIPEI_OFFSET_HOURS = 8
@@ -87,7 +90,72 @@ def _physical_store_ref(root, reference):
     return _identity_ref_bytes(root, reference, "")
 
 
-def _load_application_scope(sources, catalog, active, drift=None, *, selected_single_build=False):
+def _selected_bucket(name):
+    import stock_daily_candidate_runtime as runtime
+
+    return runtime._selected_session_bucket(name)
+
+
+def _selected_immutable_manifest_summary(root, path, expected, memo, *, expected_size=None):
+    """Rehash the exact archive on every observation; memoize only its immutable header."""
+    root, path = Path(root), Path(path)
+    if (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
+            or root.resolve(strict=True) != root or path != root / "_manifests" / (expected + ".json")
+            or path.resolve(strict=True) != path):
+        raise C0IntegrityError("selected_manifest_path_invalid")
+    memo_key = str(root), str(path), expected
+    cached = memo.get(memo_key)
+    digest = hashlib.sha256()
+    count = 0
+
+    def identity(st):
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise C0IntegrityError("selected_manifest_not_file")
+        if cached is None:
+            raw = stream.read()
+            digest.update(raw)
+            count = len(raw)
+        else:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+                count += len(block)
+        after = os.fstat(stream.fileno())
+        if path.resolve(strict=True) != path:
+            raise C0IntegrityError("selected_manifest_path_invalid")
+        with path.open("rb") as current:
+            observed = os.fstat(current.fileno())
+            final = os.fstat(stream.fileno())
+    if (not stat.S_ISREG(observed.st_mode) or identity(before) != identity(after)
+            or identity(after) != identity(observed) or identity(observed) != identity(final)
+            or count != before.st_size):
+        raise C0IntegrityError("selected_manifest_changed_during_read")
+    if digest.hexdigest() != expected:
+        raise C0IntegrityError("selected_manifest_digest_mismatch")
+    if expected_size is not None and (type(expected_size) is not int or count != expected_size):
+        raise C0IntegrityError("selected_manifest_size_mismatch")
+    if cached is None:
+        document = _identity_json(raw)
+        del raw
+        metadata = document.get("metadata") or {}
+        if not isinstance(metadata, Mapping):
+            raise C0IntegrityError("selected_manifest_metadata_invalid")
+        keys = ("application_capture_scope", "application_retention_scope",
+            "verified_market_calendar", "current_ordinary_identity")
+        schema = document.get("schema")
+        cached = count, schema if isinstance(schema, str) else None, _canonical({
+            key: metadata[key] for key in keys if key in metadata})
+        memo[memo_key] = cached
+    if cached[0] != count:
+        raise C0IntegrityError("selected_manifest_size_mismatch")
+    return json.loads(cached[2]), cached[1], {"path": str(path), "sha256": expected, "size": count}
+
+
+def _load_application_scope(sources, catalog, active, drift=None, *, selected_single_build=False,
+                            selected_manifest_memo=None, verified_head=None):
     """Read the same-head application scope.  Bindings between head and routes,
     and the policy the scope was generated under, are labels; seals still raise."""
     drift = drift if drift is not None else C0VersionDrift()
@@ -95,13 +163,39 @@ def _load_application_scope(sources, catalog, active, drift=None, *, selected_si
     if len(roots) != 1:
         raise C0IntegrityError("c0_current_scope_requires_one_canonical_published_root")
     root = next(iter(roots))
-    snapshot = sources.descriptor() if selected_single_build else sources.snapshot_descriptor()
+    snapshot = sources.descriptor() if selected_single_build or verified_head is not None else sources.snapshot_descriptor()
     published = snapshot.get("sources") or []
     if len(published) != 1:
         raise C0IntegrityError("c0_current_scope_immutable_head_ambiguous")
     head_path = published[0].get("manifest_path")
-    head = _identity_json(_stable_file_bytes(head_path))
-    head_metadata = head.get("metadata") or {}
+    immutable_sha = published[0].get("manifest_sha256")
+    immutable = (isinstance(immutable_sha, str)
+        and Path(head_path) == Path(root) / "_manifests" / (immutable_sha + ".json"))
+    if verified_head is not None:
+        pin_reference, head_size, head_metadata = verified_head
+        if (not immutable or (root, head_path, immutable_sha) != (
+                pin_reference["root"], pin_reference["manifest_path"], pin_reference["manifest_sha256"])):
+            raise C0IntegrityError("c0_mix_scope_head_changed")
+        head_bytes = None
+    elif selected_single_build and selected_manifest_memo is not None and immutable:
+        head_metadata, _, info = _selected_immutable_manifest_summary(root, head_path, immutable_sha, selected_manifest_memo)
+        head_size = info["size"]
+        head_bytes = None
+    else:
+        head_bytes = _stable_file_bytes(head_path)
+        head = _identity_json(head_bytes)
+        head_metadata = head.get("metadata") or {}
+        head_size = len(head_bytes)
+    published_refs = {"capture_scope": head_metadata.get("application_capture_scope"),
+        "retention_scope": head_metadata.get("application_retention_scope"),
+        "calendar": head_metadata.get("verified_market_calendar"),
+        "ordinary": head_metadata.get("current_ordinary_identity")}
+    if (not immutable or not all(isinstance(ref, Mapping) for ref in published_refs.values())
+            or (head_bytes is not None and hashlib.sha256(head_bytes).hexdigest() != immutable_sha)):
+        published_refs = None
+    else:
+        published_refs["head"] = {"sha256": immutable_sha, "size": head_size}
+    del head_bytes
     references = [_entry_metadata(items[0], "application_retention_scope") for items in catalog.values()]
     head_reference = head_metadata.get("application_retention_scope")
     # The head's own scope reference is authoritative; route copies are compared only.
@@ -159,7 +253,7 @@ def _load_application_scope(sources, catalog, active, drift=None, *, selected_si
     if reference.get("scope_id") != scope["scope_id"] or reference.get("capture_scope_id") != scope["capture_scope_id"]:
         raise C0IntegrityError("c0_application_scope_descriptor_identity_mismatch")
     return {"body": scope, "binding": binding, "capture": capture,
-        "capture_binding": capture_binding, "root": root,
+        "capture_binding": capture_binding, "root": root, "_native_coverage_refs": published_refs,
         "generated_under": {"scope_generated_under_policy_sha": generated["policy_sha256"],
             "current_policy_sha": present["policy_sha256"], "revision": scope.get("revision"),
             "registry_sha256": generated["registry_sha256"],
@@ -339,7 +433,21 @@ def _check_selected_context_pin(sources, expected, proof):
         raise C0IntegrityError("selected_context_pin_changed_during_build")
 
 
-def _published_sources(context_or_sources, *, selected_single_build=False):
+def _selected_entry_snapshot_matches_exit(sources, entry_snapshot):
+    # descriptor() covers the fresh public envelope, not snapshot runtime errors.
+    # Readers without the known empty error ledger keep the original export.
+    runtime_errors = getattr(sources, "_runtime_route_errors", None)
+    if (entry_snapshot is not None and entry_snapshot.get("runtime_route_errors") == []
+            and type(runtime_errors) is dict and not runtime_errors
+            and entry_snapshot.get("payload_validation") == "artifacts_only"):
+        envelope = {key: value for key, value in entry_snapshot.items() if key not in {
+            "descriptor_sha256", "pinned_sources", "runtime_route_errors", "payload_validation"}}
+        return sources.descriptor().get("descriptor_sha256") == hashlib.sha256(_canonical(envelope)).hexdigest()
+    return False
+
+
+def _published_sources(context_or_sources, *, selected_single_build=False, _return_entry_snapshot=False,
+                       require_unchanged_pin=False):
     """Resolve an existing reader or an exact immutable-head mapping, never a mutable QA file."""
     owned_reader = False
     if isinstance(context_or_sources, Mapping) and context_or_sources.get("sources") is not None:
@@ -373,11 +481,13 @@ def _published_sources(context_or_sources, *, selected_single_build=False):
                 or not callable(getattr(sources, "validate_pinned_context", None))
                 or not callable(getattr(sources, "snapshot_descriptor", None))):
             raise C0IntegrityError("daily_published_reader_contract_missing")
-        selected_pin = _selected_context_pin(sources) if selected_single_build else None
-        proof = sources.validate_pinned_context(sources.snapshot_descriptor())
-        if selected_single_build:
+        strict_pin = selected_single_build or require_unchanged_pin
+        selected_pin = _selected_context_pin(sources) if strict_pin else None
+        snapshot = sources.snapshot_descriptor()
+        proof = sources.validate_pinned_context(snapshot)
+        if strict_pin:
             _check_selected_context_pin(sources, selected_pin, proof)
-        return sources
+        return (sources, snapshot) if _return_entry_snapshot else sources
     except BaseException:
         if owned_reader:
             sources.close()
@@ -631,7 +741,7 @@ def _merge_same_labels(labels):
     return labels
 
 
-def _adoption_audit(adoption, pointer, current_contract, policy, registry, drift):
+def _adoption_audit(adoption, pointer, current_contract, policy, registry, drift, *, linear_input=None):
     """Optional administrative audit of the pointer's adoption receipt.
 
     Returns (status, verified-dict-or-None, mismatches).  A missing receipt is
@@ -674,7 +784,8 @@ def _adoption_audit(adoption, pointer, current_contract, policy, registry, drift
     try:
         verified = adoption.validate_contract_adoption(receipt_ref, pointer,
             expected_current_contract=current_contract, expected_current_projection=current_projection,
-            expected_original_projection=original_projection)
+            expected_original_projection=original_projection,
+            **({"linear_input": linear_input} if linear_input is not None else {}))
     except FileNotFoundError as exc:
         drift.note("contract_adoption_receipt_missing", recorded=receipt_ref.get("sha256"),
             detail={"missing_audit_input": str(getattr(exc, "filename", None) or exc)})
@@ -717,21 +828,38 @@ def load_active_c0_model(model_path=None, *, consumer_id=None, pointer_path=None
             artifact_size=len(explicit_raw))
         drift.note("explicit_model_differs_from_pointer", recorded=pointer.get("artifact_sha256"),
             actual=effective_pointer["artifact_sha256"], detail={"path": str(explicit), "qa_override": True})
-    status, verified, mismatches = _adoption_audit(adoption, effective_pointer, current_contract, policy, registry, drift)
+    # Reuse only the canonical MIX read. Explicit pointers and other consumers
+    # keep their existing model loading and adoption contracts.
+    linear_input = {} if consumer_id == "mix" and model_path is None and pointer_path is None else None
+    reuse = {"linear_input": linear_input} if linear_input is not None else {}
+    status, verified, mismatches = _adoption_audit(adoption, effective_pointer, current_contract, policy, registry, drift, **reuse)
     if verified is not None:
         original, anchor = verified["original_model"], verified["original_model_feature_contract"]
+        if linear_input is not None:
+            model = verified["model"]
     else:
-        original, anchor, _ = adoption.original_model_binding(effective_pointer, drift)
+        if linear_input is not None:
+            linear_input.clear()
+        original, anchor, model = adoption.original_model_binding(effective_pointer, drift, **reuse)
     if explicit_differs:
         status = "not_applicable_explicit_model"
     path = Path(effective_pointer["artifact_path"]).resolve(strict=True)
     # The pure core receives its real original five-key feature contract.  New
     # operational policy identity is exposed separately, never substituted here.
     linear_labels = []
-    model = linear.load_artifact(path, expected_policy_binding=anchor, labels=linear_labels)
+    if linear_input is None:
+        model = linear.load_artifact(path, expected_policy_binding=anchor, labels=linear_labels)
+    else:
+        model = linear.validate_loaded_artifact(model, linear_input["sidecar"], artifact_sha256=original["sha256"],
+            artifact_size=original["size"], expected_policy_binding=anchor, labels=linear_labels,
+            sidecar_has_bom=linear_input["sidecar_has_bom"])
     drift.extend(linear_labels)
     if hashlib.sha256(_stable_file_bytes(path)).hexdigest() != original["sha256"]:
         raise C0IntegrityError("c0_adoption_original_artifact_mismatch")
+    if (linear_input is not None
+            and hashlib.sha256(_stable_file_bytes(path.with_name(path.name + ".metadata.json"))).hexdigest()
+            != original["sidecar_sha256"]):
+        raise C0IntegrityError("c0_adoption_original_sidecar_mismatch")
     from datetime import datetime
     epoch = pointer.get("activated_at_utc")
     if not isinstance(epoch, str) or datetime.fromisoformat(epoch).tzinfo is None:
@@ -776,17 +904,27 @@ def _single_support_path():
     return location
 
 
-def _current_c0_sources(*, single_build=False):
+def _current_c0_sources(*, single_build=False, require_unchanged_pin=False, reuse_mix_head=False):
     _single_support_path()
     import stock_cache_lifecycle as lifecycle
-    root = Path(r"D:\TWStockData\shared_market_data")
+    root = _C0_SHARED_MARKET_ROOT
     with lifecycle.catalog_lock(lifecycle.source_registry(root)):
         raw = _stable_file_bytes(root / "_metadata" / "stock_data_current.json")
         digest = hashlib.sha256(raw).hexdigest()
         reference = {"root": str(root), "manifest_path": str(root / "_manifests" / (digest + ".json")),
                      "manifest_sha256": digest}
-        return (_published_sources(reference, selected_single_build=True) if single_build
-                else _published_sources(reference))
+        if reuse_mix_head:
+            # The current head bytes selected this exact immutable archive. Keep
+            # its scope references only after the native reader proves that pin.
+            metadata = _identity_json(raw).get("metadata") or {}
+            head = (reference, len(raw), metadata)
+            del raw
+            return _published_sources(reference, require_unchanged_pin=True), head
+        if single_build:
+            return _published_sources(reference, selected_single_build=True)
+        if require_unchanged_pin:
+            return _published_sources(reference, require_unchanged_pin=True)
+        return _published_sources(reference)
 
 
 def _price_actual_max_date(item):
@@ -886,14 +1024,15 @@ def _weekdays_after(day, now=None):
 
 
 def load_c0_published_context(context_or_sources=None, *, consumer_id=None, runtime_binding=None,
-                              selected_single_build=False):
+                              selected_single_build=False, require_unchanged_pin=False):
     """Verify a standalone context with the existing default/single pin checks."""
     return _load_c0_published_context(context_or_sources, consumer_id=consumer_id,
-        runtime_binding=runtime_binding, selected_single_build=selected_single_build)
+        runtime_binding=runtime_binding, selected_single_build=selected_single_build,
+        require_unchanged_pin=require_unchanged_pin)
 
 
 def _load_c0_published_context(context_or_sources=None, *, consumer_id=None, runtime_binding=None,
-                               selected_single_build=False, _top10_single_build=False):
+                               selected_single_build=False, _top10_single_build=False, require_unchanged_pin=False):
     """Verify small current-model/same-head scope references without price inference.
 
     The analysis day is the data actually published: ``min(scope asof, price
@@ -903,6 +1042,8 @@ def _load_c0_published_context(context_or_sources=None, *, consumer_id=None, run
     from datetime import datetime, timezone
     if type(selected_single_build) is not bool:
         raise TypeError("selected_single_build_flag_invalid")
+    if require_unchanged_pin and (context_or_sources is not None or selected_single_build or _top10_single_build):
+        raise C0IntegrityError("strict_pin_requires_standalone_current_context")
     if selected_single_build and (consumer_id != "single" or not isinstance(context_or_sources, Mapping)
             or context_or_sources.get("sources") is not None
             or callable(getattr(context_or_sources, "projection_artifacts", None)) or runtime_binding is None):
@@ -916,14 +1057,29 @@ def _load_c0_published_context(context_or_sources=None, *, consumer_id=None, run
             detail={"forward_statistics": "isolated_by_forward_ledger"})
     read_at = datetime.now(timezone.utc).isoformat()
     single_build = selected_single_build or _top10_single_build
+    selected_memo = _selected_bucket("selected_manifest_headers") if selected_single_build else None
+    entry_snapshot = None
+    mix_head = None
     if single_build:
-        sources = (_current_c0_sources(single_build=True) if context_or_sources is None
-                   else _published_sources(context_or_sources, selected_single_build=True))
+        if selected_memo is not None and not _top10_single_build:
+            sources, entry_snapshot = _published_sources(context_or_sources, selected_single_build=True,
+                _return_entry_snapshot=True)
+        else:
+            sources = (_current_c0_sources(single_build=True) if context_or_sources is None
+                       else _published_sources(context_or_sources, selected_single_build=True))
         selected_pin = _selected_context_pin(sources)
         selected_fingerprint = sources.fingerprint
+    elif require_unchanged_pin:
+        sources = _current_c0_sources(require_unchanged_pin=True)
+    elif consumer_id == "mix" and context_or_sources is None:
+        sources, mix_head = _current_c0_sources(reuse_mix_head=True)
     else:
         sources = _current_c0_sources() if context_or_sources is None else _published_sources(context_or_sources)
     try:
+        if require_unchanged_pin or mix_head is not None:
+            entry_pin = _selected_context_pin(sources)
+        if mix_head is not None:
+            selected_fingerprint = sources.fingerprint
         if _top10_single_build:
             published = sources.descriptor().get("sources") or []
             if len(published) != 1:
@@ -953,9 +1109,14 @@ def _load_c0_published_context(context_or_sources=None, *, consumer_id=None, run
         if missing_routes:
             drift.note("optional_route_unavailable", actual=missing_routes, detail={"analysed": "without_dividend_routes"})
         if single_build:
-            scope = _load_application_scope(sources, catalog, active, drift, selected_single_build=True)
+            scope = _load_application_scope(sources, catalog, active, drift, selected_single_build=True,
+                **({"selected_manifest_memo": selected_memo} if selected_memo is not None else {}))
+        elif mix_head is not None:
+            scope = _load_application_scope(sources, catalog, active, drift, verified_head=mix_head)
         else:
             scope = _load_application_scope(sources, catalog, active, drift)
+        scope = dict(scope)
+        published_refs = scope.pop("_native_coverage_refs", None)
         asof_by_market = {market.upper(): values["historical_sessions"][-1]
             for market, values in scope["body"]["markets"].items()}
         scope_asof = max(asof_by_market.values())
@@ -970,7 +1131,7 @@ def _load_c0_published_context(context_or_sources=None, *, consumer_id=None, run
         # The day each market is actually analysed: its own verified scope day, never
         # after the published price data.  ``asof`` is the latest of these days.
         analysis_by_market = {market: min(day, asof) for market, day in asof_by_market.items()}
-        if single_build:
+        if single_build or mix_head is not None:
             identity = _load_current_ordinary_identity_from_sources(sources, decision_asof=asof,
                 snapshot_fingerprint=selected_fingerprint)
         else:
@@ -994,7 +1155,7 @@ def _load_c0_published_context(context_or_sources=None, *, consumer_id=None, run
             identity["records"] = [record for record in identity["records"]
                 if (str(record.get("stock_id")), str(record.get("market") or "").upper()) in keep]
             identity["current_positive_pairs"] = [list(pair) for pair in identity["current_positive_pairs"] if tuple(pair) in keep]
-        if single_build:
+        if single_build or mix_head is not None:
             axes, calendar = _published_calendar_axes_from_sources(sources, application_scope=scope, drift=drift,
                 snapshot_fingerprint=selected_fingerprint)
         else:
@@ -1018,6 +1179,16 @@ def _load_c0_published_context(context_or_sources=None, *, consumer_id=None, run
             descriptor["artifacts"].append({"route_id": route, "source_id": item["source_id"], "root": str(item["root"]),
                 "path": artifact["path"], "sha256": artifact["sha256"], "size": artifact["size"]})
         descriptor["descriptor_sha256"] = hashlib.sha256(_canonical(descriptor)).hexdigest()
+        native_coverage = {"status": "unavailable", "reason": "native_coverage_immutable_head_unavailable"}
+        if published_refs is not None:
+            try:
+                from stock_daily_native_coverage import enrich_native_coverage
+            except ImportError:
+                native_coverage = {"status": "unavailable", "reason": "native_coverage_adapter_unavailable"}
+            else:
+                native_options = {"selected_single_build": True} if selected_memo is not None else {}
+                native_coverage = enrich_native_coverage(sources, published_refs, catalog, body,
+                    analysis_by_market, axes, calendar, policy, route_evidence, **native_options)
         try:
             bound = module.bind_snapshot(policy, "C0", dict(descriptor, verified=True,
                 application_capture_scope_id=body["capture_scope_id"]))
@@ -1044,14 +1215,26 @@ def _load_c0_published_context(context_or_sources=None, *, consumer_id=None, run
             "scope_asof": scope_asof, "price_max_date": maximum, "read_at_utc": read_at,
             "market_sessions": axes, "calendar_evidence": calendar,
             "required_route_evidence": route_evidence, "readiness": readiness,
+             "native_coverage_diagnostic": native_coverage,
             "missing_optional_routes": missing_routes,
             "policy_binding": copy.deepcopy(active["policy_binding"]), **_dual_bindings(active)}
         result["version_labels"] = drift.labels
         result["data_time"] = build_data_time(result, labels=drift.labels, model=active)
-        if selected_single_build:
-            # This proof stays local to one build; sidecars retain their original per-read gates.
+        if require_unchanged_pin or mix_head is not None:
             proof = sources.validate_pinned_context(sources.snapshot_descriptor())
+            _check_selected_context_pin(sources, entry_pin, proof)
+        if selected_single_build:
+            # The native check still independently compares the live catalog and reads its pin.
+            if _selected_entry_snapshot_matches_exit(sources, entry_snapshot):
+                snapshot = entry_snapshot
+            else:
+                entry_snapshot = None
+                snapshot = sources.snapshot_descriptor()
+            proof = sources.validate_pinned_context(snapshot)
             _check_selected_context_pin(sources, selected_pin, proof)
+            if selected_memo is not None:
+                # Transfer this build's descriptor to its resolver, never to another reader.
+                result["_selected_verified_descriptor"] = snapshot
         if _top10_single_build:
             return result, (sources, selected_pin, selected_fingerprint)
         return result
@@ -1099,6 +1282,16 @@ def load_c0_published_panel(stock_ids=None, *, context_or_sources=None, consumer
             with contextlib.suppress(Exception):
                 sources.close()
         raise
+
+
+def _c0_market_history(context, axes, market, market_asof):
+    scope_market = "TPEx" if market == "TPEX" else market
+    history = context["application_scope"]["body"]["markets"][scope_market]["historical_sessions"][-253:]
+    if history and history[-1] > market_asof:
+        # Only use the exact verified sessions available at this market's asof.
+        axis = [day for day in axes.get(market, []) if day <= market_asof]
+        history = axis[-253:] if len(axis) >= 253 and axis[-1] == market_asof else []
+    return history if len(history) == 253 and history[-1] == market_asof else None
 
 
 def _load_c0_published_panel(stock_ids=None, *, context_or_sources=None, consumer_id=None, cache_dir=None,
@@ -1157,6 +1350,7 @@ def _load_c0_published_panel(stock_ids=None, *, context_or_sources=None, consume
                 "scope_asof_by_market": copy.deepcopy(context["asof_by_market"]), "inference_asof": data_asof,
                 "source_asof": identity["source_asof"], "historical_membership_verified": False, "universe_name": "current_official_ordinary", "scope_kind": "current_all_ordinary" if stock_ids is None else "explicit_current_ordinary_filter"}
     pairs, windows = [], {}
+    market_history = {} if consumer_id == "mix" and context_or_sources is None else None
     for stock, market in requested_pairs:
         record = positives.get((stock, market))
         reason = None
@@ -1165,15 +1359,15 @@ def _load_c0_published_panel(stock_ids=None, *, context_or_sources=None, consume
         elif verified.get(market) is not True or market not in axes:
             reason = "market_calendar_applicability_or_known_range_unverified"
         else:
-            scope_market = "TPEx" if market == "TPEX" else market
-            history = context["application_scope"]["body"]["markets"][scope_market]["historical_sessions"][-253:]
             market_asof = market_asof_by_market.get(market, data_asof)
-            if history and history[-1] > market_asof:
-                # Price lags the scope: the exact 253 verified sessions ending at the
-                # market's analysed day (only from the verified calendar axis; never invented).
-                axis = [day for day in axes.get(market, []) if day <= market_asof]
-                history = axis[-253:] if len(axis) >= 253 and axis[-1] == market_asof else []
-            if len(history) != 253 or not history or history[-1] != market_asof:
+            key = market, market_asof
+            if market_history is not None and key in market_history:
+                history = market_history[key]
+            else:
+                history = _c0_market_history(context, axes, market, market_asof)
+                if market_history is not None:
+                    market_history[key] = history
+            if history is None:
                 reason = "market_calendar_exact_253_sessions_unavailable"
             else:
                 windows[market] = history
@@ -1501,6 +1695,11 @@ def c0_runtime_binding(context_or_sources=None, runtime_binding=None, *, consume
     """Bind the same pinned job to its current contract and unchanged scientific model."""
     active = runtime_binding if runtime_binding is not None else load_active_c0_model(consumer_id=consumer_id)
     context = load_c0_published_context(context_or_sources, consumer_id=consumer_id, runtime_binding=active)
+    return assemble_c0_runtime_binding(context, active)
+
+
+def assemble_c0_runtime_binding(context, active):
+    """Assemble a binding from a context already verified against this exact active model."""
     descriptor = context["descriptor"]
     return {"schema": "stock-daily-c0-runtime-binding-v2", "asof": context["asof"],
         "snapshot_fingerprint": descriptor["snapshot_fingerprint"], "published_sources": descriptor["sources"],

@@ -60,10 +60,12 @@ owner 的入口，D-stock 不複製它們。`N` 的目標位於 `programs` 之�
 
 - 正式共用行情唯一位於 `D:\TWStockData\shared_market_data`；設定登錄表是
   `D:\stock\config\shared_data_paths.json`。
-- 個股報告、快取與狀態位於 `D:\TWStockData\program_data\dstock_single`；MIX
-  報告與模型位於 `D:\MIX All`／其中央 program-data。
-- 次日 Top10 產物位於 `D:\TWStockData\program_data\tw_nextday_top10`；開盤前版 H1
-  的模型指標、快照與前瞻帳冊位於 `D:\TWStockData\program_data\stock_daily_preopen`；
+- 報告集中在 `D:\TWStockData\report`：個股在 `個股分析\c0`，Telegram 個股查詢在
+  `Telegram個股`，次日 Top10 在 `次日Top10`，MIX 在 `MIX`。個股的快取與狀態位於
+  `D:\TWStockData\program_data\dstock_single`；MIX 程式與模型位於 `D:\MIX All`／其中央
+  program-data。
+- 開盤前版 H1 的模型指標、快照與前瞻帳冊位於
+  `D:\TWStockData\program_data\stock_daily_preopen`；
   H63 U7 的模型指標、快照與前瞻紀錄位於 `D:\TWStockData\program_data\stock_h63_xs`。
 - `environment_setup` 管理 `D:\stock\.venv` 與 Windows 使用者環境變數，不 clone 或
   更新 `D:\stock\GitHub\repos`。根 `.venv` 仍由執行中的 Telegram 服務直接使用，

@@ -21,6 +21,7 @@ import uuid
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 
 import date_format as cd
 from report_comparison_bridge import attach_report_comparison, report_comparison_rows
@@ -329,6 +330,29 @@ def _digest(value):
     return hashlib.sha256(_json_bytes(value)).hexdigest()
 
 
+def _canonical_object_parts(document, encoded):
+    # Published descriptors, snapshots and report payloads have string keys.
+    if not all(isinstance(key, str) for key in document):
+        raise CandidateReportError("payload_not_json", "輸入必須可序列化為不含非有限數值的資料檔。")
+    yield b"{"
+    for index, key in enumerate(sorted(document)):
+        if index:
+            yield b","
+        yield _json_bytes(key) + b":"
+        if key in encoded:
+            yield from encoded[key]
+        else:
+            yield _json_bytes(document[key])
+    yield b"}"
+
+
+def _digest_parts(parts):
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part)
+    return digest.hexdigest()
+
+
 def _file_info(path):
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
@@ -346,14 +370,14 @@ _SELECTED_CONTEXTS = contextvars.ContextVar("single_stock_report_selected_contex
 
 
 @contextlib.contextmanager
-def _parsed_evidence_operation(*, reuse=False):
+def _parsed_evidence_operation(*, reuse=False, paired=False):
     # Only private, read-only descriptor consumers share these mappings; none escape the operation.
     if reuse and _PARSED_EVIDENCE.get() is not None:
         yield
         return
     evidence, contexts, owners = {}, {}, contextlib.ExitStack()
     token = _PARSED_EVIDENCE.set(evidence)
-    context_token = _SELECTED_CONTEXTS.set((contexts, owners))
+    context_token = _SELECTED_CONTEXTS.set((contexts, owners, paired))
     try:
         yield
     finally:
@@ -413,6 +437,33 @@ def _stable_json(path, *, sha256=None, size=None, schema=None):
     return value, {"path": str(path), "sha256": digest, "size": len(raw)}
 
 
+def _stable_published_head(path, *, sha256, size, schema):
+    runtime = sys.modules.get("stock_daily_candidate_runtime")
+    memo = runtime._selected_session_bucket("selected_manifest_headers") if runtime is not None else None
+    if memo is None:
+        return _stable_json(path, sha256=sha256, size=size, schema=schema)[1]
+    import stock_daily_contract as contract
+
+    failures = {
+        "selected_manifest_path_invalid": ("evidence_output_escape", "中央快照引用不在唯一允許的不可變 manifest 路徑。"),
+        "selected_manifest_not_file": ("evidence_not_file", "證據路徑不是一般檔案。"),
+        "selected_manifest_changed_during_read": ("evidence_changed_during_read", "證據檔在讀取期間改變，停止驗收。"),
+        "selected_manifest_digest_mismatch": ("evidence_sha256_mismatch", "完整證據檔雜湊與綁定不符。"),
+        "selected_manifest_size_mismatch": ("evidence_size_mismatch", "完整證據檔大小與綁定不符。"),
+    }
+    try:
+        _, actual_schema, info = contract._selected_immutable_manifest_summary(
+            _PUBLISHED_ROOT.resolve(), path, sha256, memo, expected_size=size)
+    except OSError as exc:
+        raise CandidateReportError("evidence_read_failed", "完整證據檔缺失或無法穩定讀取。") from exc
+    except (UnicodeError, ValueError, TypeError) as exc:
+        code, message = failures.get(str(exc), ("evidence_json_invalid", "完整證據檔不是有效的 UTF-8 資料檔。"))
+        raise CandidateReportError(code, message) from exc
+    if actual_schema != schema:
+        raise CandidateReportError("evidence_schema_mismatch", "完整證據檔格式版本與綁定不符。")
+    return info
+
+
 def _pointer(document, pointer):
     current = document
     for token in pointer.split("/")[1:]:
@@ -470,7 +521,11 @@ def _published_deployment_digest(payload):
     return _digest(binding)
 
 
-def _check_published_descriptor(descriptor, head, fingerprint):
+def _descriptor_members(descriptor):
+    return MappingProxyType({key: (_json_bytes(value),) for key, value in descriptor.items()})
+
+
+def _check_published_descriptor(descriptor, head, fingerprint, *, canonical=False, members=None):
     if (not isinstance(head, str) or not _SHA.fullmatch(head) or head != head.lower()
             or not isinstance(fingerprint, str) or not _SHA.fullmatch(fingerprint)):
         raise CandidateReportError("evidence_reference_invalid", "中央快照缺少有效 head 或快照身分指紋。")
@@ -497,8 +552,18 @@ def _check_published_descriptor(descriptor, head, fingerprint):
                 != source.get("publication_schema", "stock-data-publication-v1")):
         raise CandidateReportError("evidence_descriptor_mismatch", "重建快照不是指定中央不可變 head 的單一來源。")
     unsigned = {key: value for key, value in descriptor.items() if key != "descriptor_sha256"}
-    if descriptor.get("descriptor_sha256") != _digest(unsigned):
+    seal = descriptor.get("descriptor_sha256")
+    if canonical or members is not None:
+        # Both digests use the same member bytes, without re-encoding the large catalog.
+        if members is None:
+            members = _descriptor_members(descriptor)
+        unsigned_digest = _digest_parts(_canonical_object_parts(unsigned, members))
+    else:
+        unsigned_digest = _digest(unsigned)
+    if seal != unsigned_digest:
         raise CandidateReportError("evidence_descriptor_mismatch", "重建快照內部的完整內容指紋不符。")
+    if canonical:
+        return tuple(_canonical_object_parts(descriptor, members))
 
 
 def _selected_context_key(head, binding):
@@ -524,18 +589,30 @@ def _borrow_selected_context(head, binding):
     key = _selected_context_key(head, binding)
     record = scope[0].get(key)
     if record is None:
+        if scope[2]:
+            raise CandidateReportError("evidence_context_binding_changed", "預檢後的 context 建構綁定發生變更。")
         return None
+    if scope[2]:
+        import stock_daily_selected_deployment as deployment
+        deployment._recheck_selected_context_files(record["context"], head, record["fingerprint"])
     info = record["head"]
     path = _PUBLISHED_ROOT.resolve() / "_manifests" / (head + ".json")
     if info["path"] != str(path) or path.resolve() != path:
         raise CandidateReportError("evidence_output_escape", "借用 context 的 head 路徑不可重導到其他檔案。")
-    _stable_json(path, sha256=head, size=info["size"], schema=record["head_schema"])
+    _stable_published_head(path, sha256=head, size=info["size"], schema=record["head_schema"])
     if _selected_context_key(head, binding) != key:
         raise CandidateReportError("evidence_context_binding_changed", "借用期間的 context 建構綁定發生變更。")
     return record["context"]
 
 
-def _resolve_published_descriptor(reference, payload):
+def _discard_selected_contexts():
+    # Inference may update the reader's verified artifacts. Never lend it twice.
+    scope = _SELECTED_CONTEXTS.get()
+    if scope is not None:
+        scope[0].clear()
+
+
+def _resolve_published_descriptor(reference, payload, *, canonical=False):
     expected_keys = {"schema", "kind", "root", "path", "sha256", "size", "container_schema",
         "head_sha256", "snapshot_fingerprint", "descriptor_sha256", "reconstruction",
         "deployment_binding_sha256"}
@@ -559,11 +636,14 @@ def _resolve_published_descriptor(reference, payload):
     if (reference.get("root") != str(root) or reference.get("path") != str(path)
             or path.resolve() != path):
         raise CandidateReportError("evidence_output_escape", "中央快照引用不在唯一允許的不可變 manifest 路徑。")
-    _, info = _stable_json(path, sha256=head, size=reference["size"], schema=reference["container_schema"])
+    info = _stable_published_head(path, sha256=head, size=reference["size"], schema=reference["container_schema"])
     evidence = _PARSED_EVIDENCE.get()
     context_key = _selected_context_key(head, payload["deployment_binding"])
     cache_key = ("published_snapshot_descriptor", _digest(reference), context_key)
     descriptor = evidence.get(cache_key) if evidence is not None else None
+    scope = _SELECTED_CONTEXTS.get()
+    if scope is not None and scope[2] and scope[0] and (context_key not in scope[0] or descriptor is None):
+        raise CandidateReportError("evidence_context_binding_changed", "預檢後的快照引用或 context 建構綁定發生變更。")
     context = sources = None
     try:
         if descriptor is None:
@@ -571,35 +651,36 @@ def _resolve_published_descriptor(reference, payload):
             try:
                 context = deployment.load_selected_context(head, payload["deployment_binding"])
                 sources = context["sources"]
-                descriptor = sources.snapshot_descriptor()
+                descriptor = context.pop("_selected_verified_descriptor", None)
+                if descriptor is None:
+                    descriptor = sources.snapshot_descriptor()
             except Exception as exc:
                 raise CandidateReportError("evidence_reconstruction_failed", "無法由指定不可變 head 精確重建快照。") from exc
             # Recheck exact head bytes after reconstruction; never trust a later path stat alone.
-            _stable_json(path, sha256=info["sha256"], size=info["size"], schema=reference["container_schema"])
-        _check_published_descriptor(descriptor, head, fingerprint)
-        if _digest(descriptor) != reference["descriptor_sha256"]:
+            _stable_published_head(path, sha256=info["sha256"], size=info["size"], schema=reference["container_schema"])
+        parts = _check_published_descriptor(descriptor, head, fingerprint, canonical=True)
+        if _digest_parts(parts) != reference["descriptor_sha256"]:
             raise CandidateReportError("evidence_descriptor_mismatch", "不可變 head 重建內容與原始完整快照指紋不同。")
         if context is not None:
             if _selected_context_key(head, payload["deployment_binding"]) != context_key:
                 raise CandidateReportError("evidence_context_binding_changed", "重建期間的 context 建構綁定發生變更。")
-            scope = _SELECTED_CONTEXTS.get()
             if evidence is not None and scope is not None and context_key not in scope[0]:
                 scope[1].callback(sources.close)
                 sources = None
                 scope[0][context_key] = {"context": context, "head": info,
-                    "head_schema": reference["container_schema"]}
+                    "head_schema": reference["container_schema"], "fingerprint": fingerprint}
         if evidence is not None:
             evidence[cache_key] = descriptor
-        return descriptor
+        return parts if canonical else descriptor
     finally:
         if sources is not None:
             sources.close()
 
 
-def _make_published_descriptor_reference(payload, descriptor_digest):
+def _make_published_descriptor_reference(payload, descriptor_digest, members):
     snapshot = payload["snapshot_binding"]
     head, fingerprint = snapshot["head_sha256"], snapshot.get("snapshot_fingerprint")
-    _check_published_descriptor(snapshot["descriptor"], head, fingerprint)
+    _check_published_descriptor(snapshot["descriptor"], head, fingerprint, members=members)
     root = _PUBLISHED_ROOT.resolve()
     path = root / "_manifests" / (head + ".json")
     if path.resolve() != path:
@@ -613,7 +694,6 @@ def _make_published_descriptor_reference(payload, descriptor_digest):
         "container_schema": snapshot["descriptor"]["sources"][0].get("publication_schema", "stock-data-publication-v1"),
         "head_sha256": head, "snapshot_fingerprint": fingerprint, "descriptor_sha256": descriptor_digest,
         "reconstruction": _PUBLISHED_RECONSTRUCTION, "deployment_binding_sha256": _published_deployment_digest(payload)}
-    _resolve_published_descriptor(reference, payload)
     return reference
 
 
@@ -625,20 +705,32 @@ def _make_descriptor_reference(payload, output_dir):
     model, info = _stable_json(binding["path"], sha256=binding["sha256"], schema=binding["schema"])
     model_snapshot = _pointer(model, "/metadata/snapshot_binding")
     model_descriptor = _pointer(model, _MODEL_DESCRIPTOR_POINTER)
-    descriptor_digest = _digest(descriptor)
+    read_only = _read_only_storage(payload)
+    members, original_digest = None, None
+    if (read_only and type(descriptor) is dict
+            and all(type(key) is str for key in descriptor)
+            and all(type(key) is str for key in snapshot)
+            and all(type(key) is str for key in payload)):
+        # These immutable bytes belong to this preparation only. Preflight re-encodes both inputs.
+        members = _descriptor_members(descriptor)
+        parts = tuple(_canonical_object_parts(descriptor, members))
+        descriptor_digest = _digest_parts(parts)
+        original_digest = _digest_inline_descriptor_payload(payload, parts)
+    else:
+        descriptor_digest = _digest(descriptor)
     head = snapshot.get("head_sha256")
     if not _SHA.fullmatch(str(head or "")):
         raise CandidateReportError("evidence_head_missing", "當期快照缺少有效內容指紋，不能建立完整證據引用。")
     if _digest(model_descriptor) == descriptor_digest and model_snapshot.get("head_sha256") == head:
         return {"schema": _REFERENCE_SCHEMA, "kind": "model_json", **info,
                 "container_schema": model["schema"], "json_pointer": _MODEL_DESCRIPTOR_POINTER,
-                "head_sha256": head, "descriptor_sha256": descriptor_digest}
-    if _read_only_storage(payload):
-        return _make_published_descriptor_reference(payload, descriptor_digest)
-    return _save_descriptor_evidence(descriptor, head, output_dir)
+                "head_sha256": head, "descriptor_sha256": descriptor_digest}, original_digest
+    if read_only:
+        return _make_published_descriptor_reference(payload, descriptor_digest, members), original_digest
+    return _save_descriptor_evidence(descriptor, head, output_dir), original_digest
 
 
-def _resolve_descriptor_reference(reference, payload, report_path=None):
+def _resolve_descriptor_reference(reference, payload, report_path=None, *, canonical_published=False):
     snapshot, binding = payload.get("snapshot_binding") or {}, payload.get("model_binding") or {}
     if not isinstance(reference, dict) or reference.get("schema") != _REFERENCE_SCHEMA:
         raise CandidateReportError("evidence_reference_invalid", "完整證據引用格式不正確。")
@@ -652,7 +744,7 @@ def _resolve_descriptor_reference(reference, payload, report_path=None):
         if not binding.get("path") or not binding.get("sha256") or not binding.get("schema"):
             raise CandidateReportError("evidence_model_binding_missing", "模型證據綁定不完整，不能接受引用。")
         _stable_json(binding["path"], sha256=binding["sha256"], schema=binding["schema"])
-        return _resolve_published_descriptor(reference, payload)
+        return _resolve_published_descriptor(reference, payload, canonical=canonical_published)
     elif kind == "model_json":
         if (reference.get("json_pointer") != _MODEL_DESCRIPTOR_POINTER
                 or reference.get("container_schema") != binding.get("schema")
@@ -695,6 +787,21 @@ def _restore_descriptor(payload, descriptor):
     return {**payload, "snapshot_binding": snapshot}
 
 
+def _digest_inline_descriptor_payload(payload, parts):
+    snapshot = _canonical_object_parts(payload["snapshot_binding"], {"descriptor": parts})
+    return _digest_parts(_canonical_object_parts(payload, {"snapshot_binding": snapshot}))
+
+
+def _digest_resolved_payload(payload, reference, path=None):
+    if isinstance(reference, dict) and reference.get("kind") == "published_snapshot_descriptor":
+        # Use only bytes computed by this resolution, never a claimed digest or cached
+        # encoding of a descriptor that could have changed between independent checks.
+        parts = _resolve_descriptor_reference(reference, payload, path, canonical_published=True)
+        return _digest_inline_descriptor_payload(_restore_descriptor(payload, None), parts)
+    descriptor = _resolve_descriptor_reference(reference, payload, path)
+    return _digest(_restore_descriptor(payload, descriptor))
+
+
 def _prepare_report_payload(payload, output_dir):
     snapshot = payload.get("snapshot_binding") or {}
     if "descriptor" in snapshot and "descriptor_reference" in snapshot:
@@ -702,13 +809,17 @@ def _prepare_report_payload(payload, output_dir):
     if "descriptor" not in snapshot:
         reference = snapshot.get("descriptor_reference")
         if reference is not None:
-            descriptor = _resolve_descriptor_reference(reference, payload)
-            return payload, _digest(_restore_descriptor(payload, descriptor)), reference
+            return payload, _digest_resolved_payload(payload, reference), reference
         return payload, _digest(payload), None
-    reference = _make_descriptor_reference(payload, output_dir)
+    reference, original_digest = _make_descriptor_reference(payload, output_dir)
+    if reference["kind"] == "published_snapshot_descriptor":
+        # The supplied catalog's bytes are no longer retained during reconstruction.
+        _resolve_published_descriptor(reference, payload)
     compact_snapshot = {key: value for key, value in snapshot.items() if key != "descriptor"}
     compact_snapshot["descriptor_reference"] = reference
-    return {**payload, "snapshot_binding": compact_snapshot}, _digest(payload), reference
+    if original_digest is None:
+        original_digest = _digest(payload)
+    return {**payload, "snapshot_binding": compact_snapshot}, original_digest, reference
 
 
 def _evidence_summary(payload, reference=None, descriptor_digest=None):
@@ -1653,7 +1764,7 @@ def _report_insights(payload):
     keys = ("summary", "technical", "fundamentals", "flows", "context", "data_notes")
     if _report_context(payload) is None:
         return {key: [] for key in keys}
-    result = build_report_insights(payload)
+    result = build_report_insights(payload, select_report_technical_features=select_report_technical_features)
     if not isinstance(result, dict) or any(not isinstance(result.get(key), list)
             or any(not isinstance(value, str) for value in result[key]) for key in keys):
         raise CandidateReportError("report_insights_invalid", "中文解讀未提供約定的章節內容，停止產出。")
@@ -1818,7 +1929,8 @@ def _brief_reminders(payload, prediction_notes):
     calibration = prediction.get("calibration_status", (payload.get("metrics") or {}).get("calibration_status"))
     # 開盤前版為主時，提醒註明是備援對照表的機率（開盤前版的機率是校準後）。
     block = payload.get("preopen_h1") if payload.get("horizon_sessions") == 1 else None
-    owner = "備援對照表的" if isinstance(block, dict) and block.get("status") == "used" else ""
+    owner = ("備援對照表的" if isinstance(block, dict) and block.get("status") == "used"
+             and not _preopen_h1_date_issue(payload) else "")
     if failures:
         reminders.append("估計限制：" + "；".join(dict.fromkeys(failures)) + "。")
     elif calibration and str(calibration).startswith("uncalibrated") and _state(calibration).startswith("未校準"):
@@ -1901,19 +2013,23 @@ def _prediction_blocker(prediction):
     return "；".join(_zh(text) for text in relevant) or None
 
 
-def _technical_summary(payload, view):
-    rows, sentences = [], []
+def select_report_technical_features(payload):
+    """Select stock/date-compatible table values; preserve raw units for the caller."""
     features, conflicts = {}, set()
-    names = {"return_5", "return_20", "return_60", "volume_ratio_20"}
-    stock_id = str((payload.get("stock") or {}).get("stock_id"))
+    names = {"return_5", "return_20", "return_60", "volume_ratio_20", "volatility_20", "volatility_60"}
+    identity = (payload.get("stock") or {}).get("stock_id")
     asof = _day(payload.get("asof"))
+    if identity is None or not str(identity).strip() or not asof:
+        return features
+    stock_id = str(identity)
     for item in payload.get("feature_values") or []:
         if not isinstance(item, dict) or item.get("name") not in names or _num(item.get("value")) is None:
             continue
         if item.get("stock_id") is not None and str(item["stock_id"]) != stock_id:
             continue
-        item_day = _day(item.get("asof", item.get("date")))
-        if item_day and item_day != asof:
+        dates = [item[key] for key in ("asof", "date", "data_date", "signal_date")
+                 if item.get(key) is not None and item[key] != ""]
+        if any(_day(value) != asof for value in dates):
             continue
         name, value = item["name"], (_num(item["value"]), item.get("unit"))
         if name in features and features[name] != value:
@@ -1921,6 +2037,12 @@ def _technical_summary(payload, view):
         features[name] = value
     for name in conflicts:
         features.pop(name, None)
+    return features
+
+
+def _technical_summary(payload, view):
+    rows, sentences = [], []
+    features = select_report_technical_features(payload)
     for n in (5, 20, 60):  # 報酬數值只列在表格，段落不再複述
         if "return_" + str(n) not in features:
             continue
@@ -2018,6 +2140,28 @@ def _preopen_percent(value, signed=False):
     return _MISSING if number is None else f"{number * 100:{'+' if signed else ''},.2f}%"
 
 
+def _preopen_h1_date_issue(payload):
+    if not isinstance(payload, dict):
+        return None
+    block = payload.get("preopen_h1")
+    if payload.get("horizon_sessions") != 1 or not isinstance(block, dict) or block.get("status") != "used":
+        return None
+    actual_signal, actual_target = _day(block.get("signal_date")), _day(block.get("target_date"))
+    asof = _day(payload.get("asof")) or _day(block.get("expected_signal_date"))
+    pred = payload.get("prediction") or {}
+    target = (_day(payload.get("target_session_date", pred.get("target_session_date")))
+              or _day(block.get("base_target_date")))
+    if target and actual_target and target != actual_target:
+        return ("開盤前版原目標日 " + actual_target + "，本報告目標交易日 " + target
+                + "；兩者不一致，不得視為本次目標的預測。")
+    if block.get("target_date_consistent") is False:
+        return "開盤前版目標日未通過日期一致性確認，不得視為本次目標的預測。"
+    if asof and actual_signal and asof != actual_signal:
+        return ("開盤前版原訊號日 " + actual_signal + "，本報告資料日 " + asof
+                + "；兩者不一致，不得視為本次目標的預測。")
+    return None
+
+
 def _preopen_h1_view(payload):
     """(段落, 主要表格, 原預測表標題, 揭露表格)；無開盤前版區塊時與原版輸出完全相同。"""
     block = payload.get("preopen_h1") if payload.get("horizon_sessions") == 1 else None
@@ -2029,6 +2173,8 @@ def _preopen_h1_view(payload):
         if block.get("status") == "fallback":
             notice += "原因：" + str(block.get("reason_zh") or "開盤前版不可用") + "。"
         return [notice], [], "本股預測（" + label + "）", []
+    if issue := _preopen_h1_date_issue(payload):
+        return ["【日期提醒】" + issue], [], "本股預測（" + label + "）", []
     import single_stock_preopen as preopen  # 「前一晚美股」與註記的顯示文字與 C0 PDF 共用
     rank, universe = block.get("rank"), block.get("universe_rows")
     rank_text = (f"第 {rank} 名／共 {universe} 檔" if type(rank) is int and type(universe) is int else _MISSING)
@@ -2044,6 +2190,9 @@ def _preopen_h1_view(payload):
             ["前一晚美股", preopen.us_overnight_text(block)],
             ["訊號日至目標日", str(_day(block.get("signal_date")) or "未提供") + " 收盤至 "
              + str(_day(block.get("target_date")) or "未提供") + " 收盤"]]
+    profit = preopen.profit_per_lot_text(block)
+    if profit is not None:
+        rows.insert(2, [preopen.PROFIT_PER_LOT_LABEL, profit])
     dated = block.get("target_date_consistent") is False  # 目標日與本報告日曆不同：列「日期提醒」
     target_note = block.get("target_note_zh")
     target_note = re.sub(r"^日期提醒：", "", target_note).strip() if isinstance(target_note, str) else ""
@@ -2584,8 +2733,11 @@ def _render_pdf(path, payload, sections, fonts):
                 canvas.drawString(x, 23, value)
                 x += pdfmetrics.stringWidth(value, name, 8)
         canvas.restoreState()
+    binding = payload.get("deployment_binding")
+    compress_pages = (_read_only_storage(payload) and _deployment_status(payload) == "active"
+                      and isinstance(binding, dict) and binding.get("consumer_id") == "single")
     document = SimpleDocTemplate(str(path), pagesize=(595, 842), leftMargin=48, rightMargin=48,
-                                 topMargin=38, bottomMargin=48, pageCompression=0,
+                                 topMargin=38, bottomMargin=48, pageCompression=int(compress_pages),
                                  title=title, author="個股分析",
                                  subject="candidate-sections-sha256=" + _digest(sections))
     document.build(story, onFirstPage=footer, onLaterPages=footer)
@@ -2686,9 +2838,8 @@ def _validate_sidecar_payload(payload, sidecar, path):
         if "descriptor" in snapshot or not isinstance(snapshot.get("descriptor_reference"), dict):
             raise CandidateReportError("report_binding_mismatch", "引用版附件未正確保存完整證據引用。")
         reference = snapshot["descriptor_reference"]
-        descriptor = _resolve_descriptor_reference(reference, stored, path)
+        original_digest = _digest_resolved_payload(stored, reference, path)
         descriptor_digest = reference["descriptor_sha256"]
-        original_digest = _digest(_restore_descriptor(stored, descriptor))
         if (sidecar.get("stored_payload_sha256") != stored_digest
                 or sidecar.get("original_payload_sha256") != original_digest
                 or sidecar.get("runtime_payload_sha256") != stored.get("runtime_payload_sha256")):
@@ -2708,6 +2859,8 @@ def validate_candidate_report(payload, pdf_path: Path) -> dict:
 
 def _validate_candidate_report(payload, pdf_path):
     try:
+        if issue := _preopen_h1_date_issue(payload):
+            raise CandidateReportError("preopen_date_mismatch", issue)
         sections = build_report_sections(payload)
         path = Path(pdf_path)
         _check_output_path(payload, path)
@@ -2748,7 +2901,13 @@ def _validate_candidate_report(payload, pdf_path):
 @_parsed_evidence_operation()
 def write_candidate_report(payload: dict, output_dir: Path) -> dict:
     """Publish a unique PDF/JSON bundle by one directory rename, only after preflight."""
+    return _write_candidate_report(payload, output_dir)
+
+
+def _write_candidate_report(payload, output_dir):
     _attach_preopen_h1(payload)
+    if issue := _preopen_h1_date_issue(payload):
+        raise CandidateReportError("preopen_date_mismatch", issue)
     _attach_h63_xs(payload)
     attach_report_comparison(payload)
     sections = build_report_sections(payload)

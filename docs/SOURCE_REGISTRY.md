@@ -19,8 +19,8 @@
 - 2026-08-30 live observation：User PATH 中舊的 `D:\stock\programs\full_market_analysis` segment 已移除 1 筆（35→34），target count 為 0；Machine PATH 未變更，其餘 segment 順序與文字保留。
 - **更正｜目前的正式證據**（依 `programs\cross_system_validation\README.md`，2026-10-12 起的 C0 現行架構）：
   - Central：以 `D:\TWStockData\shared_market_data\_metadata\stock_data_current.json` 與同 SHA 的 `_manifests`、`_objects` 為準；`services\market_update\receipts\latest_manifest.json` 已不存在，下表「中央正式行情與共用原始資料」列的 receipt 內容是 2026-08-30 的盤點紀錄。
-  - MIX：以 `D:\TWStockData\program_data\mix\reports\LATEST_C0_RUN.json` 為準。
-  - 單股：報告是按需產生，位於 `D:\TWStockData\program_data\dstock_single\reports\c0`，沒有最新指標；`latest_report_manifest.json` 屬已退役的舊流程。
+  - MIX：以 `D:\TWStockData\report\MIX\LATEST_C0_RUN.json` 為準。
+  - 單股：報告是按需產生，位於 `D:\TWStockData\report\個股分析\c0`，沒有最新指標；`latest_report_manifest.json` 屬已退役的舊流程。
 
 ## 來源分類
 
@@ -39,7 +39,7 @@
 
 1. 正式行情內容、資料日、coverage、PIT、hash 與發布資格：以中央發布指標 `_metadata\stock_data_current.json` 及其在 `D:\TWStockData\shared_market_data` 的 `_manifests`、`_objects` 為準。
 2. 程式應讀寫哪裡：以 `config\shared_data_paths.json` 為準；它不能取代資料內容驗證。
-3. 正式報告是否可交付：MIX 以 `LATEST_C0_RUN.json` 及其 manifest 為準，單股以 `reports\c0` 內各報告自身的封存驗證為準，並以 acceptance 報告確認；`latest_report_manifest.json` 只屬歷史證據。
+3. 正式報告是否可交付：MIX 以 `LATEST_C0_RUN.json` 及其 manifest 為準，單股以 `個股分析\c0` 內各報告自身的封存驗證為準，並以 acceptance 報告確認；`latest_report_manifest.json` 只屬歷史證據。
 4. 外部研究 Repo 的來源身分與觀察版本：以 `source_manifest_v1.json` 加 `.source_provenance.json` 為準（2026-08-23 觀察紀錄；兩者位於 `D:\stock\GitHub`，不在本 repository 追蹤範圍，現況未核對）。本 repository 追蹤的 `programs\environment_setup\sources`（36 個來源）只是分類說明，尚未被指定為新的 system of record。
 5. AI／Agent／UI 參考內容：只以 reference-only 索引與各 Repo 自帶公開證據為準；不得轉為正式資料來源。
 
@@ -83,7 +83,7 @@
 
 ## AI 使用規則
 
-新任務開始時，先讀本文件，再依 source class 選來源：
+選擇或改用資料、程式或研究來源，或判定正式報告可交付性時，依來源分類查本文件及對應權威證據。
 
 ```text
 formal-data       → 只讀中央發布指標 / shared_market_data
@@ -94,4 +94,4 @@ reference-only    → 只作 AI／Agent／UI 方法參考，不作交易或推�
 legacy-reference  → 只作相容性研究，不回填正式流程
 ```
 
-遇到來源缺失、manifest SHA 不一致、資料日不符、PIT/freshness 未驗證、Repo dirty 或 reference-only 邊界不清時，應回報 `pending`／`blocked`，停止推論與發布。
+遇到來源缺失、manifest SHA 不一致、資料日不符、PIT/freshness 未驗證、Repo dirty 或 reference-only 邊界不清時，應回報 `pending`／`blocked`，停止依未驗證來源推論、推薦與發布，並只做必要的唯讀診斷。

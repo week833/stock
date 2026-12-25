@@ -9,6 +9,7 @@ import math
 import os
 import json
 import re
+import sys
 import tempfile
 import time
 import functools
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from numbers import Integral, Real
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping
 from urllib.parse import urlencode
 try:
@@ -27,6 +29,8 @@ except ModuleNotFoundError:  # shared/ is not on sys.path yet (module imported d
     import sys as _sys
     _sys.path.append(str(Path(__file__).resolve().parents[2] / "shared"))
     import date_format as cd
+
+import stock_market_daily_reader as market_daily_reader
 
 
 _CANONICAL_SHARED_MARKET_DATA_ROOT = Path(r'D:\TWStockData\shared_market_data')
@@ -1423,10 +1427,24 @@ class _HashingReader:
         return block
 
 
+def _selected_json_pairs(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('duplicate JSON key')
+    return result
+
+
+def _selected_json_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError('nonstandard JSON number')
+    return value
+
+
 class _JSONStream:
     """Strict incremental JSON reader, retaining at most one row/value and a chunk."""
 
-    def __init__(self, handle):
+    def __init__(self, handle, *, selected_json=False):
         self.handle = handle
         self.buffer, self.pos, self.eof = '', 0, False
         self.utf8 = codecs.getincrementaldecoder('utf-8')('strict')
@@ -1439,17 +1457,27 @@ class _JSONStream:
                     raise ValueError('duplicate JSON key')
                 result[key] = value
             return result
-        self.decoder = json.JSONDecoder(parse_constant=bad_constant, object_pairs_hook=unique)
+        self.decoder = json.JSONDecoder(parse_constant=bad_constant,
+            object_pairs_hook=_selected_json_pairs if selected_json else unique,
+            parse_float=_selected_json_float if selected_json else None)
 
-    def fill(self):
+    def fill(self, target=None):
         if self.eof:
             return False
         self.buffer = self.buffer[self.pos:]
         self.pos = 0
-        block = self.handle.read(_CHUNK_SIZE)
-        self.eof = not block
-        self.buffer += self.utf8.decode(block, final=self.eof)
-        return bool(block)
+        chunks = [self.buffer]
+        length = len(self.buffer)
+        while True:
+            block = self.handle.read(_CHUNK_SIZE)
+            self.eof = not block
+            chunk = self.utf8.decode(block, final=self.eof)
+            chunks.append(chunk)
+            length += len(chunk)
+            if self.eof or target is None or length >= target:
+                break
+        self.buffer = ''.join(chunks)
+        return not self.eof
 
     def peek(self):
         while True:
@@ -1466,8 +1494,9 @@ class _JSONStream:
             raise ValueError('invalid or truncated JSON delimiter')
         self.pos += 1
 
-    def value(self):
-        self.peek()
+    def value(self, *, positioned=False):
+        if not positioned:
+            self.peek()
         while True:
             try:
                 value, end = self.decoder.raw_decode(self.buffer, self.pos)
@@ -1476,9 +1505,7 @@ class _JSONStream:
                     raise ValueError('invalid or truncated JSON value') from None
                 # Grow the pending text to at least twice its size before decoding again, so a value of n
                 # bytes is decoded O(log n) times rather than once per chunk (memory stays within 2n + chunk).
-                target = 2 * (len(self.buffer) - self.pos)
-                while self.fill() and len(self.buffer) - self.pos < target:
-                    pass
+                self.fill(2 * (len(self.buffer) - self.pos))
                 continue
             # A numeric token may be split immediately after a valid prefix.
             if end == len(self.buffer) and not self.eof:
@@ -1504,14 +1531,35 @@ class _JSONStream:
                 return
             self.take(',')
 
-    def rows(self, selected, found, payload_metadata, row_callback=None):
+    def _selected_array(self):
+        self.take('[')
+        if self.peek() != ']':
+            value, peek = self.value, self.peek
+            while True:
+                yield value(positioned=True)
+                token = self.buffer[self.pos:self.pos + 1]
+                if token != ',' and token != ']':
+                    token = peek()
+                if token == ']':
+                    break
+                if token != ',':
+                    raise ValueError('invalid or truncated JSON delimiter')
+                self.pos += 1
+                if self.buffer[self.pos:self.pos + 1] in ' \t\r\n':
+                    peek()  # Also refills when the comma ends this chunk.
+        self.pos += 1
+
+    def rows(self, selected, found, payload_metadata, row_callback=None, *, array_scan=None):
         if self.peek() == '[':
             found.add('root')
-            for row in self.array():
-                if row_callback is not None:
-                    row_callback('root', row)
-                if selected == 'root':
-                    yield row
+            if array_scan is not None:
+                array_scan(self, 'root')
+            else:
+                for row in self.array():
+                    if row_callback is not None:
+                        row_callback('root', row)
+                    if selected == 'root':
+                        yield row
         elif self.peek() == '{':
             self.take('{')
             keys = set()
@@ -1523,13 +1571,17 @@ class _JSONStream:
                     keys.add(key)
                     self.take(':')
                     if self.peek() == '[':
-                        if key in ('data', 'records', 'rows'):
+                        is_row_array = key in ('data', 'records', 'rows')
+                        if is_row_array:
                             found.add(key)
-                        for row in self.array():
-                            if row_callback is not None and key in ('data', 'records', 'rows'):
-                                row_callback(key, row)
-                            if key == selected:
-                                yield row
+                        if array_scan is not None:
+                            array_scan(self, key if is_row_array else None)
+                        else:
+                            for row in self.array():
+                                if row_callback is not None and is_row_array:
+                                    row_callback(key, row)
+                                if key == selected:
+                                    yield row
                     else:
                         value = self.value()
                         if key == 'fetched_at' and (value is None or isinstance(value, (str, int, float, bool))):
@@ -1545,16 +1597,26 @@ class _JSONStream:
             raise ValueError('trailing JSON content')
 
 
-def _validate_rows_impl(root, ref, found, payload_metadata, *, required=True, row_callback=None):
+def _validate_rows_impl(root, ref, found, payload_metadata, *, required=True, row_callback=None, array_scan=None):
     path = _path(root, ref.get('ref', ref.get('path')))
     digest, size = ref.get('sha256'), ref.get('size')
     if required and (digest is None or size is None):
         raise ValueError('artifact hash/size missing')
+    if market_daily_reader.is_partitioned(ref):
+        identity = _file_identity(path.stat())
+        for row in market_daily_reader.iter_rows(root, ref):
+            if row_callback is not None:
+                row_callback('root', row)
+        if identity != _file_identity(path.stat()):
+            raise ValueError('artifact replaced during parsing')
+        found.add('root')
+        return digest, size, identity
     with path.open('rb') as handle:
         identity = _file_identity(os.fstat(handle.fileno()))
         reader = _HashingReader(handle)
         # Exhaust strict parsing before exposing any rows or verified metadata.
-        for _ in _JSONStream(reader).rows(None, found, payload_metadata, row_callback):
+        for _ in _JSONStream(reader, selected_json=array_scan is not None).rows(
+                None, found, payload_metadata, row_callback, array_scan=array_scan):
             pass
         if identity != _file_identity(os.fstat(handle.fileno())):
             raise ValueError('artifact changed during parsing')
@@ -1569,20 +1631,21 @@ def _validate_rows_impl(root, ref, found, payload_metadata, *, required=True, ro
     return actual, reader.count, identity
 
 
-def _validate_rows(root, ref, found, payload_metadata, *, required=True, row_callback=None):
+def _validate_rows(root, ref, found, payload_metadata, *, required=True, row_callback=None, array_scan=None):
     try:
         return _validate_rows_impl(root, ref, found, payload_metadata,
-                                   required=required, row_callback=row_callback)
+                                   required=required, row_callback=row_callback, array_scan=array_scan)
     except PublishedArtifactValidationError:
         raise
     except (ValueError, TypeError, UnicodeError) as exc:
         raise PublishedArtifactValidationError(str(exc)) from exc
 
 
-def _check_declared_record_count(route, state, entry, count):
-    """A streamed-only manifest route must hold exactly its declared number of rows in the row array."""
+def _check_declared_record_count(route, state, entry, count, *, selected_json=False):
+    """Bind the selected array count when the manifest contract requires an exact count."""
     declared = entry.get('record_count') if isinstance(entry, Mapping) else None
-    if (route in _STREAMED_ONLY_ROUTE_IDS and state['kind'] == 'manifest_json' and declared is not None
+    if ((selected_json or route in _STREAMED_ONLY_ROUTE_IDS) and state['kind'] == 'manifest_json'
+            and declared is not None
             and (type(declared) is not int or declared != count)):
         raise PublishedArtifactValidationError(
             f'{route} record count mismatch: declared {declared!r}, read {count}')
@@ -1910,6 +1973,209 @@ def _cached_rows(path, identity, records, expected=None):
     yield from records
     if identity != _file_identity(path.stat()) and _rehashed_identity(path, expected) is None:
         raise ValueError('artifact changed during parsing')
+
+
+def _filter_artifact_rows(rows, predicate):
+    with contextlib.closing(rows):
+        yield from filter(predicate, rows)
+
+
+@dataclass(frozen=True)
+class _SelectedStreamRows:
+    authority: tuple
+    identity: tuple
+    array: str
+    count: int
+    payload_metadata: Mapping
+    rows: tuple
+    partition_proof: Any = None
+
+
+_SELECTED_PARTITION_ROUTES = frozenset(('finmind_price_adj', 'official_market_daily'))
+_SELECTED_PARTITION_FORMAT = 'twstock.market-daily-partitions.v1'
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectedPartitionObject:
+    items: tuple
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectedPartitionArray:
+    items: tuple
+
+
+def _freeze_selected_partition_row(value):
+    kind = type(value)
+    if kind is dict:
+        if any(type(key) is not str for key in value):
+            raise TypeError('unsupported partition row key')
+        return _SelectedPartitionObject(tuple((key, _freeze_selected_partition_row(child))
+                                              for key, child in value.items()))
+    if kind is list:
+        return _SelectedPartitionArray(tuple(_freeze_selected_partition_row(child) for child in value))
+    if kind is tuple:
+        return tuple(_freeze_selected_partition_row(child) for child in value)
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        return value
+    raise TypeError('unsupported partition row value')
+
+
+def _thaw_selected_partition_row(value):
+    if type(value) is _SelectedPartitionObject:
+        return {key: _thaw_selected_partition_row(child) for key, child in value.items}
+    if type(value) is _SelectedPartitionArray:
+        return [_thaw_selected_partition_row(child) for child in value.items]
+    if type(value) is tuple:
+        return tuple(_thaw_selected_partition_row(child) for child in value)
+    return value
+
+
+def _selected_partition_evidence(verify, root, ref, route, *, before_decode=False):
+    try:
+        proof = (verify(root, ref, route_id=route, before_decode=True)
+                 if before_decode else verify(root, ref, route_id=route))
+        if type(proof) is not getattr(market_daily_reader, 'SelectedPartitionProof', None):
+            raise ValueError('selected session partition proof type invalid')
+        expected_bytes_verified = not before_decode
+        if proof.bytes_verified is not expected_bytes_verified:
+            raise ValueError('selected session partition byte verification mode mismatch')
+        digest, count = proof.logical_sha256, proof.row_count
+        if (type(digest) is not str or not re.fullmatch('[0-9a-f]{64}', digest)
+                or type(count) is not int or count < 0):
+            raise ValueError('selected session partition logical proof invalid')
+        declared = ref.get('record_count')
+        if declared is not None and (type(declared) is not int or declared != count):
+            raise ValueError('selected session partition record count mismatch')
+    except (AttributeError, OSError, ValueError, TypeError, KeyError) as exc:
+        raise PublishedArtifactValidationError(str(exc)) from exc
+    return proof
+
+
+def _prepare_selected_partition(root, ref, route, path, authority, payload_metadata, collect, reusable):
+    verify, iter_rows = market_daily_reader.verify_selected_partition, market_daily_reader.iter_rows
+    authority += (ref['body_format'], ref.get('record_count'), verify, iter_rows)
+    identity = _file_identity(path.stat())
+    relative = ref.get('ref', ref.get('path'))
+
+    def check_descriptor():
+        if _path(root, relative) != path or _file_identity(path.stat()) != identity:
+            raise PublishedArtifactValidationError('selected session partition descriptor changed')
+        if market_daily_reader.iter_rows is not iter_rows or market_daily_reader.verify_selected_partition is not verify:
+            raise PublishedArtifactValidationError('selected session partition reader changed')
+
+    if reusable is not None:
+        if authority != reusable.authority or reusable.partition_proof is None:
+            raise PublishedArtifactValidationError('selected session partition authority changed')
+        if getattr(reusable.partition_proof, 'bytes_verified', None) is not True:
+            raise PublishedArtifactValidationError('selected session partition receipt bytes unverified')
+        verified = _selected_partition_evidence(verify, root, ref, route)
+        check_descriptor()
+        if (identity != reusable.identity or verified != reusable.partition_proof
+                or verified.row_count != reusable.count):
+            raise PublishedArtifactValidationError('selected session partition proof changed')
+        return ref['sha256'], ref['size'], identity, 'root', verified.row_count, reusable
+
+    before = _selected_partition_evidence(verify, root, ref, route, before_decode=True)
+    found, records, count = set(), [], 0
+
+    def collect_root(key, row):
+        nonlocal count, records
+        if key != 'root':
+            raise PublishedArtifactValidationError('selected session partition row array invalid')
+        # Unlike the JSON stream, the partition validator reports root only after exhaustion.
+        count += 1
+        if records is not None:
+            try:
+                if collect(row):
+                    records.append(_freeze_selected_partition_row(row))
+            except (ValueError, TypeError, KeyError, RecursionError):
+                records = None  # Keep validating all rows; the legacy consumer handles this selection.
+
+    digest, size, parsed_identity = _validate_rows(root, ref, found, payload_metadata,
+                                                   row_callback=collect_root)
+    verified = _selected_partition_evidence(verify, root, ref, route)
+    check_descriptor()
+    if (before != verified or parsed_identity != identity or found != {'root'}
+            or (digest, size) != (ref['sha256'], ref['size'])):
+        raise PublishedArtifactValidationError('selected session partition proof changed')
+    if count != verified.row_count:
+        raise PublishedArtifactValidationError('selected session partition record count mismatch')
+    receipt = (None if records is None else _SelectedStreamRows(authority, identity, 'root', count,
+               MappingProxyType(dict(payload_metadata)), tuple(records), verified))
+    return digest, size, identity, 'root', count, receipt
+
+
+def _freeze_selected_json(value):
+    if type(value) is dict:
+        return MappingProxyType({key: _freeze_selected_json(child) for key, child in value.items()})
+    if type(value) is list:
+        return tuple(_freeze_selected_json(child) for child in value)
+    return value
+
+
+def _thaw_selected_json(value):
+    if type(value) is MappingProxyType:
+        return {key: _thaw_selected_json(child) for key, child in value.items()}
+    if type(value) is tuple:
+        return [_thaw_selected_json(child) for child in value]
+    return value
+
+
+def _prepare_selected_json(root, ref, path, authority, payload_metadata, collect, reusable):
+    relative = ref.get('ref', ref.get('path'))
+    if (type(reusable) is _SelectedStreamRows and reusable.partition_proof is None
+            and authority == reusable.authority and _file_identity(path.stat()) == reusable.identity):
+        try:
+            digest, size, identity = _verify_file(root, ref)
+        except (OSError, ValueError, TypeError) as exc:
+            raise PublishedArtifactValidationError(str(exc)) from exc
+        if identity == reusable.identity and path == _path(root, relative):
+            return digest, size, identity, reusable.array, reusable.count, reusable
+
+    found, selected, count, records = set(), None, 0, None
+
+    def scan_array(stream, key):
+        nonlocal selected, count, records
+        rows = stream._selected_array()
+        if key is None or key != next(name for name in _ARRAY_KEYS if name in found):
+            for _ in rows:
+                pass
+            return
+        # The array precedence is independent of member order; keep just the best candidate.
+        selected, count, records = key, 0, []
+        for row in rows:
+            count += 1
+            if records is not None:
+                try:
+                    if collect(row):
+                        records.append(_freeze_selected_json(row))
+                except (ValueError, TypeError, KeyError, RecursionError):
+                    records = None  # Validate the rest, then let the legacy predicate handle selection.
+
+    digest, size, identity = _validate_rows(root, ref, found, payload_metadata, array_scan=scan_array)
+    receipt = (None if records is None else _SelectedStreamRows(authority, identity, selected, count,
+               MappingProxyType(dict(payload_metadata)), tuple(records)))
+    return digest, size, identity, selected, count, receipt
+
+
+def _selected_session_rows(root, relative, path, identity, pin, receipt, predicate, captured):
+    pin_path, pin_identity = pin
+
+    def check_identity():
+        if pin_path.resolve() != pin_path or _file_identity(pin_path.stat()) != pin_identity:
+            raise PublishedArtifactValidationError('selected session manifest changed during read')
+        if _path(root, relative) != path or _file_identity(path.stat()) != identity:
+            raise PublishedArtifactValidationError('selected session artifact changed during read')
+
+    check_identity()
+    thaw = _thaw_selected_json if receipt.partition_proof is None else _thaw_selected_partition_row
+    for frozen in receipt.rows:
+        row = thaw(frozen)
+        if predicate(row):
+            yield row
+    check_identity()
+    captured.append(receipt)
 
 
 # Routes whose completion proof (published_single_stock_projection._select) reads the all-stock date scope of an
@@ -2410,6 +2676,8 @@ class _ManifestPinBinding:
     def __init__(self, state, pinned_errors):
         self.state, self.pinned_errors = state, pinned_errors
         self.cursor, self.errors, self.mismatch = {}, {}, None
+        self._selected_routes = None
+        self._selected_pin = None
 
     def fail(self, reason):
         if self.mismatch is None:
@@ -2437,6 +2705,10 @@ class _ManifestPinBinding:
                 return self.fail(f'entry_changed:{route}')
             if pinned_ref is not pinned_entry and _canonical(pinned_ref) != entry_bytes:
                 return self.fail(f'ref_changed:{route}')
+            if self._selected_routes is not None:
+                digest = self._selected_routes[route]
+                _pin_digest_part(digest, entry_bytes)
+                _pin_digest_part(digest, entry_bytes)
             self.cursor[route] = index + 1
 
     def finish(self, top):
@@ -2468,7 +2740,157 @@ class _ManifestPinBinding:
             raise ValueError('published_context_pin_binding_mismatch:' + self.mismatch)
 
 
+def _selected_reader_bucket(name):
+    # Reading an unrelated publication must not import or activate the candidate runtime.
+    runtime = sys.modules.get('stock_daily_candidate_runtime')
+    bucket = getattr(runtime, '_selected_session_bucket', None)
+    return None if bucket is None else bucket(name)
+
+
+def _selected_catalog_clone_enabled(state, root):
+    if (type(state) is not dict or type(root) is not type(_CANONICAL_SHARED_MARKET_DATA_ROOT)
+            or root != _CANONICAL_SHARED_MARKET_DATA_ROOT):
+        return False
+    source_id, kind = state.get('source_id'), state.get('kind')
+    if type(source_id) is not str or source_id != 'shared_market_data' or type(kind) is not str or kind != 'manifest_json':
+        return False
+    runtime = sys.modules.get('stock_daily_candidate_runtime')
+    active = getattr(runtime, '_active_selected_read_session', None)
+    return callable(active) and active() is not None
+
+
+class _NonNativeCatalogClone(Exception):
+    pass
+
+
+def _catalog_atom(value):
+    kind = type(value)
+    return kind is str or kind is int or kind is float or kind is bool or value is None
+
+
+def _clone_native_catalog(value, memo, depth):
+    if _catalog_atom(value):
+        return value
+    if depth >= 64:
+        raise _NonNativeCatalogClone
+    identity = id(value)
+    existing = memo.get(identity)
+    if existing is not None:
+        return existing
+    kind = type(value)
+    if kind is dict:
+        result = value.copy()
+        memo[identity] = result
+        for key, child in result.items():
+            if type(key) is not str:
+                raise _NonNativeCatalogClone
+            if not _catalog_atom(child):
+                result[key] = _clone_native_catalog(child, memo, depth + 1)
+    elif kind is list:
+        result = value.copy()
+        memo[identity] = result
+        for index, child in enumerate(result):
+            if not _catalog_atom(child):
+                result[index] = _clone_native_catalog(child, memo, depth + 1)
+    elif kind is tuple:
+        children = [_clone_native_catalog(child, memo, depth + 1) for child in value]
+        # A tuple can be reached again before its first traversal finishes through a mutable child.
+        if identity in memo:
+            return memo[identity]
+        if all(original is child for original, child in zip(value, children)):
+            return value
+        result = tuple(children)
+        memo[identity] = result
+    else:
+        raise _NonNativeCatalogClone
+    return result
+
+
+def _clone_pinned_catalog(value):
+    memo = {}
+    try:
+        return _clone_native_catalog(value, memo, 0)
+    except (_NonNativeCatalogClone, RecursionError):
+        # Discard even a cyclic partial clone before standard deepcopy starts over.
+        while memo:
+            _, partial = memo.popitem()
+            if type(partial) is dict or type(partial) is list:
+                partial.clear()
+        partial = None
+    return copy.deepcopy(value)
+
+
+def _pin_digest_part(digest, raw):
+    digest.update(len(raw).to_bytes(8, 'big'))
+    digest.update(raw)
+
+
+def _pin_binding_header(binding):
+    state = {key: value for key, value in binding.state.items() if key != 'entries'}
+    state['root'] = str(state['root'])
+    return _sha(_canonical((state, binding.pinned_errors)))
+
+
+def _pin_binding_digest(binding, header, verified_routes=None):
+    combined = hashlib.sha256()
+    _pin_digest_part(combined, header.encode('ascii'))
+    for route, pairs in sorted(binding.state['entries'].items()):
+        if verified_routes is None:
+            digest = hashlib.sha256()
+            for ref, entry in pairs:
+                raw = _canonical(entry)
+                _pin_digest_part(digest, raw if ref is entry else _canonical(ref))
+                _pin_digest_part(digest, raw)
+        else:
+            digest = verified_routes[route]
+        _pin_digest_part(combined, _canonical((route, len(pairs), digest.hexdigest())))
+    return combined.hexdigest()
+
+
 def _verify_pin_file(path, expected, binding=None, store=None):
+    bucket = _selected_reader_bucket('bound_manifest_pins') if type(binding) is _ManifestPinBinding else None
+    if type(binding) is _ManifestPinBinding:
+        binding._selected_pin = None
+    if (bucket is None or store != _CANONICAL_SHARED_MARKET_DATA_ROOT or binding.cursor
+            or binding.errors or binding.mismatch is not None or binding.state.get('error')
+            or binding.state.get('source_id') != 'shared_market_data' or binding.state.get('kind') != 'manifest_json'
+            or binding.state.get('root') != store or binding.state.get('snapshot_id') != expected
+            or binding.state.get('identity', {}).get('manifest_sha256') != expected
+            or not isinstance(expected, str) or re.fullmatch('[0-9a-f]{64}', expected) is None
+            or path != store / PUBLICATION_ARCHIVE_DIRNAME / (expected + '.json') or path.resolve() != path):
+        return _verify_pin_file_full(path, expected, binding, store)
+
+    # Same code and grammar, same file authority, and a digest of the actual binding input, not a descriptor tag.
+    logic = (_verify_pin_file_full, _stream_pin_document, _stream_pin_object, _stream_pin_value,
+             _JSONStream.__init__, _JSONStream.value, _JSONStream.fill, _JSONStream.array, _JSONStream.peek,
+             _JSONStream.take, _ManifestPinBinding.add, _ManifestPinBinding.finish, _ManifestPinBinding.fail,
+             _manifest_dataset_refs, _route, _canonical)
+    try:
+        key = (path, expected, _sha(Path(__file__).read_bytes()), logic)
+        receipt = bucket.pop(key, None)
+        header = _pin_binding_header(binding)
+        if receipt is not None and receipt[0] == _pin_binding_digest(binding, header):
+            size = receipt[1]
+            _, count, identity = _verify_file(store, {'path': path, 'sha256': expected, 'size': size})
+            if path.resolve() == path and _file_identity(path.stat()) == identity:
+                binding._selected_pin = path, identity, expected, count
+                bucket[key] = receipt
+                return count
+        routes = {route: hashlib.sha256() for route in binding.state['entries']}
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return _verify_pin_file_full(path, expected, binding, store)
+
+    binding._selected_routes = routes
+    try:
+        count = _verify_pin_file_full(path, expected, binding, store)
+        if header == _pin_binding_header(binding):
+            bucket[key] = _pin_binding_digest(binding, header, routes), count
+        return count
+    finally:
+        binding._selected_routes = None
+
+
+def _verify_pin_file_full(path, expected, binding=None, store=None):
     """Hash, strictly parse and (optionally) bind one pin file in a single bounded-memory pass (no byte cap).
 
     Returns the bytes read.  Checks, in order: unchanged file identity and full length, SHA-256, strict JSON, then
@@ -2498,6 +2920,8 @@ def _verify_pin_file(path, expected, binding=None, store=None):
         raise ValueError(f'published_context_pin_json_invalid:{parse_error}') from parse_error
     if binding is not None:
         binding.finish(top)
+        if type(binding) is _ManifestPinBinding:
+            binding._selected_pin = path, after, expected, count
     return count
 
 
@@ -2916,9 +3340,12 @@ class PublishedSources:
             proof_refs(metadata)
         for entries in state['entries'].values():
             for reference, entry in entries:
-                refs.append(_reader_physical_ref(root,
-                    _path(root, reference.get('ref', reference.get('path'))),
-                    reference.get('sha256'), reference.get('size')))
+                if market_daily_reader.is_partitioned(reference):
+                    refs.extend(market_daily_reader.physical_refs(root, reference))
+                else:
+                    refs.append(_reader_physical_ref(root,
+                        _path(root, reference.get('ref', reference.get('path'))),
+                        reference.get('sha256'), reference.get('size')))
                 proof_refs(entry)
                 proof_refs(entry.get('metadata'))
         unique = {}
@@ -3048,12 +3475,17 @@ class PublishedSources:
             try:
                 for ref, entry in state['entries'].get(route, []):
                     entry = self._published_entry(state, entry)
-                    raw = _read(state['root'], ref, required=state['kind'] != 'manifest_json')
-                    payload = _json(raw)
+                    if market_daily_reader.is_partitioned(ref, route):
+                        payload = list(market_daily_reader.iter_rows(state['root'], ref, route_id=route))
+                        digest, size = ref['sha256'], ref['size']
+                    else:
+                        raw = _read(state['root'], ref, required=state['kind'] != 'manifest_json')
+                        payload = _json(raw)
+                        digest, size = _sha(raw), len(raw)
                     selected_ref = dict(root=str(state['root']), path=str(ref.get('ref', ref.get('path'))),
-                                        sha256=_sha(raw), size=len(raw))
+                                        sha256=digest, size=size)
                     selected.append(PublishedArtifact(route, payload, state['source_id'],
-                        state['snapshot_id'], _sha(raw), str(entry.get('status', 'unknown')),
+                        state['snapshot_id'], digest, str(entry.get('status', 'unknown')),
                         dict(entry, source_kind=state['kind'], selected_ref=selected_ref)))
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 message = f'{type(exc).__name__}: {exc}'
@@ -3170,7 +3602,10 @@ class PublishedSources:
         selected = None if route_ids is None else {_route(route) for route in route_ids}
         pinned = []
         for state in self._sources:
-            catalog = copy.deepcopy({key: value for key, value in state.items() if key != 'root'})
+            clone = (_clone_pinned_catalog if type(self) is PublishedSources and self.row_cache_dir is None
+                     and len(self._sources) == 1 and _selected_catalog_clone_enabled(state, state['root'])
+                     else copy.deepcopy)
+            catalog = clone({key: value for key, value in state.items() if key != 'root'})
             catalog['errors'] = copy.deepcopy(self._pinned_catalog_errors[state['index']])
             catalog['root'] = str(state['root'])
             catalog['entries'] = {route: entries for route, entries in catalog['entries'].items()
@@ -3227,6 +3662,9 @@ class PublishedSources:
                     'size': ref.get('size'),
                     'status': entry.get('status', 'unknown'),
                 }
+                if 'body_format' in ref:
+                    descriptor['body_format'] = ref['body_format']
+                    descriptor['record_count'] = entry.get('record_count')
                 result.append({
                     'root': str(state['root']),
                     'artifact_descriptor': descriptor,
@@ -3353,6 +3791,9 @@ class PublishedSources:
         a file changed while read, invalid JSON, a catalog not bound to the verified manifest bytes, invalid pin
         identities or paths, and a re-pin whose latest head itself does not verify.
         """
+        session_pins = _selected_reader_bucket('verified_reader_pins')
+        if session_pins is not None:
+            session_pins.pop(self._reader_owner, None)
         drift = C0VersionDrift()
         repinned = False
         try:
@@ -3429,6 +3870,9 @@ class PublishedSources:
             # catalog of this reader that is not bound to the verified manifest bytes still fails there.
             drift.note('catalog_mismatch', recorded=reconstructed.fingerprint, actual=self.fingerprint,
                        detail={'reason': mismatch})
+            if (type(self) is PublishedSources and self.row_cache_dir is None and len(self._sources) == 1
+                    and _selected_catalog_clone_enabled(self._sources[0], self._sources[0]['root'])):
+                del reconstructed  # Release the stale catalog before allocating its replacement.
             reconstructed = type(self).from_descriptor(self.snapshot_descriptor(), row_cache_dir=self.row_cache_dir,
                                                         _lease_sources=False)
             if self._catalog_difference(reconstructed) is not None:
@@ -3477,10 +3921,43 @@ class PublishedSources:
             return 'runtime_route_errors_differ'
         if reconstructed.fingerprint != self.fingerprint:
             return 'snapshot_fingerprint_differs'
-        # The two catalogs are compared by the SHA-256 of their canonical bytes, serialized one after the other, so
-        # only one serialization is alive at a time (the head of 2026-10-05 serializes to 61 MB per catalog).
-        if (_sha(_canonical(catalog(reconstructed._sources, reconstructed._pinned_catalog_errors)))
-                != _sha(_canonical(catalog(self._sources, self._pinned_catalog_errors)))):
+        def same_plain_json(left, right, depth=0):
+            if depth >= 64:
+                return False  # Defer deep or cyclic values to the canonical encoder.
+            kind = type(left)
+            if kind is list or kind is tuple:
+                return (type(right) in (list, tuple) and len(left) == len(right)
+                        and all(same_plain_json(a, b, depth + 1) for a, b in zip(left, right)))
+            if kind is not type(right):
+                return False
+            if kind is dict:
+                if len(left) != len(right) or not all(type(key) is str for key in right):
+                    return False
+                for key, value in left.items():
+                    if (type(key) is not str or not safe_string(key)
+                            or key not in right or not same_plain_json(value, right[key], depth + 1)):
+                        return False
+                return True
+            if kind is str:
+                return left == right and safe_string(left)
+            if kind is int:
+                # Below Python's minimum configurable decimal-string conversion limit.
+                return left == right and left.bit_length() < 2048
+            if kind is float:
+                return (left == right and math.isfinite(left)
+                        and (left != 0 or math.copysign(1, left) == math.copysign(1, right)))
+            return (kind is bool and left is right) or left is None
+
+        surrogate = re.compile(r'[\ud800-\udfff]').search
+
+        def safe_string(value):
+            return value.isascii() or surrogate(value) is None
+
+        left = catalog(reconstructed._sources, reconstructed._pinned_catalog_errors)
+        right = catalog(self._sources, self._pinned_catalog_errors)
+        # Equal ordinary catalogs need no serialization. Preserve the encoder's exact
+        # behavior on differences or unusual inputs, including rejection of invalid JSON.
+        if not same_plain_json(left, right) and _sha(_canonical(left)) != _sha(_canonical(right)):
             return 'catalog_content_differs'
         return None
 
@@ -3488,6 +3965,8 @@ class PublishedSources:
         """Hash, parse and bind the small pin files of ``reconstructed`` (see ``validate_pinned_context``)."""
         verified_paths = []
         pin_bytes_read = 0
+        session_pins = _selected_reader_bucket('verified_reader_pins')
+        selected_pins = {}
         for state in reconstructed._sources:
             identity = state.get('identity', {})
             for path_key, digest_key in (
@@ -3538,8 +4017,15 @@ class PublishedSources:
                 def moved(message, code, checked):
                     return _PinnedHeadMoved(message, code=code, state_index=state['index'], path=checked)
 
+                def verify(checked):
+                    verifier = binding()
+                    count = _verify_pin_file(checked, expected, verifier, store)
+                    if session_pins is not None and verifier is not None and verifier._selected_pin is not None:
+                        selected_pins[state['index']] = verifier._selected_pin
+                    return count
+
                 try:
-                    pin_bytes_read += _verify_pin_file(path, expected, binding(), store)
+                    pin_bytes_read += verify(path)
                 except FileNotFoundError:
                     if not archived:
                         if repinnable:
@@ -3556,7 +4042,7 @@ class PublishedSources:
                                         path) from None
                         raise ValueError('published_context_pin_archive_missing') from None
                     path = retry
-                    pin_bytes_read += _verify_pin_file(path, expected, binding(), store)
+                    pin_bytes_read += verify(path)
                 except ValueError as exc:
                     # Only the mutable head may legitimately hold other bytes (a newer publication).  A
                     # content-addressed <sha>.json / <sha>.splice.json with other bytes is tamper: re-raised.
@@ -3585,6 +4071,8 @@ class PublishedSources:
                 elif raw.decode('ascii').strip() != identity.get('seal_sha256'):
                     raise ValueError('published_context_pointer_target_mismatch')
                 verified_paths.append(str(pointer_path.resolve()))
+        if session_pins is not None:
+            session_pins[self._reader_owner] = selected_pins
         return {
             'status': 'verified',
             'snapshot_fingerprint': reconstructed.fingerprint,
@@ -3613,7 +4101,11 @@ class PublishedSources:
         result = cls([], row_cache_dir=row_cache_dir)
         identities, sources, catalog_refs = [], [], set()
         for index, item in enumerate(pinned):
-            state = copy.deepcopy(item)
+            clone = (_clone_pinned_catalog if cls is PublishedSources and _lease_sources is False
+                     and row_cache_dir is None and len(pinned) == 1 and type(item) is dict
+                     and type(item.get('root')) is str
+                     and _selected_catalog_clone_enabled(item, Path(item['root'])) else copy.deepcopy)
+            state = clone(item)
             root = Path(state['root'])
             if not root.is_absolute() or str(root.resolve()) != str(root):
                 raise ValueError('pinned root must be canonical and absolute')
@@ -3692,6 +4184,59 @@ class PublishedSources:
         yields rows and checks file identity again on exhaustion.
         """
         yield from self._iter_artifact_rows(route_id)
+
+    def iter_filtered_artifact_rows(self, route_id, predicate):
+        """Yield leased matches after full validation; the predicate must be side-effect-free."""
+        return self._iter_artifact_rows(route_id, row_predicate=predicate)
+
+    def iter_selected_session_artifact_rows(self, route_id, predicate, *, item, collect, reusable, captured):
+        """Use request-owned raw rows under leases; collect is a pure, date-independent selection."""
+        session = (item, collect, reusable, captured)
+        return self._iter_artifact_rows(route_id, row_predicate=predicate, row_session=session)
+
+    def _selected_session_pin(self, route, item):
+        if len(self._sources) != 1 or not self._reader_owner.leases:
+            return None
+        state = self._sources[0]
+        refs = self._reader_manifest_refs.get(state['index'], ())
+        artifacts = self.projection_artifacts(route)
+        if (state['kind'] != 'manifest_json' or len(refs) != 1 or not refs[0]['expand']
+                or len(artifacts) != 1):
+            return None
+        pinned = artifacts[0]
+        desc = pinned['artifact_descriptor']
+        status = desc['status']
+        if (type(status) is not str or not status.strip() or status.strip().lower() == 'unknown'
+                or any(item.get(key) != pinned[key] for key in (
+                    'root', 'source_id', 'source_kind', 'snapshot_id', 'source_identity',
+                    'parent_identity', 'artifact_descriptor'))):
+            return None
+        if 'body_format' in desc and (
+                desc['body_format'] != _SELECTED_PARTITION_FORMAT or route not in _SELECTED_PARTITION_ROUTES
+                or not callable(getattr(market_daily_reader, 'verify_selected_partition', None))):
+            return None
+        pin = refs[0]
+        root, ref = state['root'], pin['ref']
+        parent, snapshot = pinned['parent_identity'], pinned['snapshot_id']
+        if (not root.is_absolute() or root.resolve() != root or Path(pin['root']) != root
+                or type(parent) is not str or type(snapshot) is not str
+                or ref['sha256'] != parent or ref['sha256'] != snapshot
+                or type(ref['size']) is not int or type(desc['size']) is not int
+                or not isinstance(desc['sha256'], str) or not re.fullmatch('[0-9a-f]{64}', desc['sha256'])):
+            return None
+        path = root / ref['ref']
+        if path.suffix != '.json' or is_publication_splice_path(path):
+            return None
+        if path != _path(root, ref['ref']):
+            raise PublishedArtifactValidationError('selected session manifest path changed')
+        # The context boundary has already hashed and bound this pin under the same reader lease.
+        pins = _selected_reader_bucket('verified_reader_pins')
+        proof = None if pins is None else pins.get(self._reader_owner, {}).get(state['index'])
+        if proof is None or proof[0] != path or proof[2:] != (ref['sha256'], ref['size']):
+            return None
+        if _file_identity(path.stat()) != proof[1]:
+            raise PublishedArtifactValidationError('selected session manifest identity changed since context verification')
+        return proof
 
     def iter_stock_artifact_rows(self, route_id, stock_id):
         from published_single_stock_projection import CURRENT_C0_ROUTE_IDS
@@ -3857,12 +4402,17 @@ class PublishedSources:
                     latest = day
         return latest
 
-    def _iter_artifact_rows(self, route_id, stock_id=None, date_only=False):
-        return _ReaderLeaseIterator(self._iter_artifact_rows_unleased(route_id, stock_id, date_only),
-                                    self._reader_owner, artifact_rows=True)
+    def _iter_artifact_rows(self, route_id, stock_id=None, date_only=False, *, row_predicate=None, row_session=None):
+        iterator = self._iter_artifact_rows_unleased(route_id, stock_id, date_only,
+                                                     row_predicate=row_predicate, row_session=row_session)
+        return _ReaderLeaseIterator(iterator, self._reader_owner, artifact_rows=True)
 
-    def _iter_artifact_rows_unleased(self, route_id, stock_id=None, date_only=False):
+    def _iter_artifact_rows_unleased(self, route_id, stock_id=None, date_only=False, *, row_predicate=None,
+                                     row_session=None):
         route = _route(route_id)
+        pin = self._selected_session_pin(route, row_session[0]) if row_session is not None else None
+        if pin is not None:
+            _, collect, reusable, captured = row_session
         for state in self._sources:
             if state.get('error') or route in state['errors']:
                 continue
@@ -3876,6 +4426,18 @@ class PublishedSources:
                     cache_path, cache_identity, cached = None, None, None
                     records = None
                     quality_metadata = None
+                    receipt, selected_input = None, None
+                    if pin is not None:
+                        authority = (route, state['source_id'], state['snapshot_id'], state['root'], path,
+                                     ref.get('ref', ref.get('path')), ref['sha256'], ref['size'], entry['status'], pin)
+                        if 'body_format' in ref:
+                            selected_input = _prepare_selected_partition(state['root'], ref, route, path,
+                                authority, payload_metadata, collect, reusable)
+                        else:
+                            declared = entry.get('record_count')
+                            authority += (type(declared), declared)
+                            selected_input = _prepare_selected_json(state['root'], ref, path,
+                                authority, payload_metadata, collect, reusable)
                     if (self.row_cache_dir is not None and (stock_id is not None or date_only)
                             and isinstance(ref.get('sha256'), str)
                             and re.fullmatch('[0-9a-f]{64}', ref['sha256'])
@@ -3912,7 +4474,14 @@ class PublishedSources:
                         else:
                             digest, size, identity = _verify_file(state['root'], ref)
                             cached = _load_row_cache(cache_path, cache_identity)
-                    if cached is not None:
+                    if selected_input is not None:
+                        digest, size, identity, selected, decoded_count, receipt = selected_input
+                        if selected is not None:
+                            _check_declared_record_count(route, state, entry, decoded_count,
+                                                         selected_json='body_format' not in ref)
+                        if receipt is not None:
+                            payload_metadata = dict(receipt.payload_metadata)
+                    elif cached is not None:
                         selected = cached['selected_array']
                         payload_metadata = cached['payload_metadata']
                         records = cached['records']
@@ -3926,7 +4495,30 @@ class PublishedSources:
                                      if cache_path is not None else None)
                         row_counts = {key: 0 for key in _ARRAY_KEYS}
                         callback = collector
-                        if route in _STREAMED_ONLY_ROUTE_IDS:
+                        selected_rows = None
+                        if row_predicate is not None and 'body_format' not in ref:
+                            selected_rows = {}
+                            current_key, matches = None, None
+
+                            def callback(key, row):
+                                nonlocal current_key, matches
+                                row_counts[key] += 1
+                                if key != current_key:
+                                    current_key = key
+                                    # Retain only the best candidate array seen so far.
+                                    if key == next(name for name in _ARRAY_KEYS if name in found):
+                                        selected_rows.clear()
+                                        matches = selected_rows[key] = []
+                                    else:
+                                        matches = None
+                                if matches is not None:
+                                    try:
+                                        if row_predicate(row):
+                                            matches.append(row)
+                                    except (ValueError, TypeError, KeyError):
+                                        # Defer predicate failures to the old reader after full validation.
+                                        matches = selected_rows[key] = None
+                        elif route in _STREAMED_ONLY_ROUTE_IDS:
                             def callback(key, row, _collector=collector, _counts=row_counts):
                                 _counts[key] += 1
                                 if _collector is not None:
@@ -3937,6 +4529,8 @@ class PublishedSources:
                         selected = next((key for key in _ARRAY_KEYS if key in found), None)
                         if selected is not None:
                             _check_declared_record_count(route, state, entry, row_counts[selected])
+                            if selected_rows is not None:
+                                records = selected_rows.get(selected, ())
                         if selected is not None and collector is not None and not date_only:
                             collector.finish()
                             quality_metadata = collector.quality[selected]
@@ -3975,7 +4569,7 @@ class PublishedSources:
                              selected_ref=selected_ref, payload_metadata=payload_metadata,
                              **(_quality_projection_fields(quality_metadata)
                                 if quality_metadata is not None else {})))
-                    prepared.append((artifact, path, identity, selected, records))
+                    prepared.append((artifact, path, identity, selected, records, ref, receipt))
                 except (OSError, ValueError, TypeError, KeyError) as exc:
                     message = f'{type(exc).__name__}: {exc}'
                     if collector is not None and collector.spool is not None:
@@ -3986,16 +4580,27 @@ class PublishedSources:
                     self.diagnostics.append(f'{state["source_id"]}/{route}: {message}')
                     prepared = []
                     break
-            for artifact, path, identity, selected, records in prepared:
+            for artifact, path, identity, selected, records, ref, receipt in prepared:
                 expected = (artifact.content_sha256, artifact.metadata['selected_ref']['size'])
+                if receipt is not None:
+                    self._remember(artifact)
+                    yield artifact, _selected_session_rows(state['root'], ref.get('ref', ref.get('path')),
+                        path, identity, pin[:2], receipt, row_predicate, captured)
+                    continue
                 if identity != _file_identity(path.stat()):
                     # Integrity retry (plan 2.4): same bytes re-hashed -> continue; different bytes -> raise.
                     identity = _rehashed_identity(path, expected)
                     if identity is None:
                         raise ValueError('artifact changed before parsing')
                 self._remember(artifact)
-                yield artifact, (_cached_rows(path, identity, records, expected) if records is not None
-                                 else _stream_rows(path, identity, selected, set(), expected=expected))
+                if records is not None:
+                    yield artifact, _cached_rows(path, identity, records, expected)
+                    continue
+                if market_daily_reader.is_partitioned(ref, route):
+                    rows = market_daily_reader.iter_rows(state['root'], ref, route_id=route)
+                else:
+                    rows = _stream_rows(path, identity, selected, set(), expected=expected)
+                yield artifact, rows if row_predicate is None else _filter_artifact_rows(rows, row_predicate)
 
 
     @_reader_operation

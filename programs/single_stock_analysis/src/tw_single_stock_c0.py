@@ -25,11 +25,12 @@ import stock_daily_contract as contract
 import stock_daily_selected_deployment as selected
 import date_format as cd
 import single_stock_preopen as preopen
+import single_stock_report_paths as report_paths
 import single_stock_h63_xs as h63xs
 from report_comparison_bridge import attach_report_comparison, report_comparison_rows, comparison_preview_html
 
 REPORT_SCHEMA=contract.C0_REPORT_SCHEMA
-DEFAULT_OUTPUT=Path(r'D:\TWStockData\program_data\dstock_single\reports\c0')
+DEFAULT_OUTPUT=report_paths.LOCAL_REPORT_ROOT/'c0'
 NO_ESTIMATE_CLASS='c0_no_estimate_data_time_only'
 # Same canonical published root as contract._current_c0_sources(); a caller's job
 # pin names one immutable head _manifests/<sha>.json under it.
@@ -479,6 +480,9 @@ def _preopen_rows(block):
         ('可交易母體名次',tradable),
         ('前一晚美股',preopen.us_overnight_text(block)),
         ('訊號日至目標日',f"{_day(block.get('signal_date'))} 收盤至 {_day(block.get('target_date'))} 收盤")]
+    profit=preopen.profit_per_lot_text(block)
+    if profit is not None:
+        rows.insert(2,(preopen.PROFIT_PER_LOT_LABEL,profit))
     # describe 只列其他列沒有的註記（籌碼、日曆等）；沒有註記就不列。
     notes=preopen.describe_notes(block)
     if notes:rows.append(('資料註記',notes))
@@ -667,7 +671,7 @@ def _write_json(path,payload):
 
 
 def _report_paths(output_dir,code,horizon):
-    output=Path(output_dir).resolve();output.mkdir(parents=True,exist_ok=True)
+    output=report_paths.resolve_report_output_path(output_dir);output.mkdir(parents=True,exist_ok=True)
     stem=f"c0_{code}_h{horizon}_{_now_taipei().strftime('%Y%m%dT%H%M%S%f')}"
     return output/(stem+'.pdf'),output/(stem+'.json')
 
@@ -928,7 +932,7 @@ def main(horizon,argv=None):
         help='明確使用候選模型產生研究報告；不改單股採用指標、共用模型或前瞻帳本')
     parser.add_argument('--horizons',help='僅候選模式：市場交易日期限，以逗號分隔；預設沿用入口期限')
     parser.add_argument('--h1-source',choices=preopen.SOURCES,
-        help='H1 顯示來源：auto（預設；開盤前版快照可用就用，較舊的快照照用並註記，不可用才回退 C0 基準並標示原因）、'
+        help='H1 顯示來源：auto（預設；開盤前版快照新鮮就用，否則回退 C0 基準並標示原因）、'
              'preopen（必須用開盤前版，不可用即停止）、c0（強制舊行為）；未指定時讀環境變數 '+preopen.SOURCE_ENV)
     parser.add_argument('--h63-source',choices=h63xs.SOURCES,
         help='H63 顯示來源（ADR-0009）：auto（預設；U7 三個月相對強弱快照可用就顯示，否則只顯示原因）、'
@@ -962,7 +966,10 @@ def main(horizon,argv=None):
         if args.resolve_only or args.resolve_stock is not None:
             job=selected.analysis_binding() if os.environ.get(selected.BINDING_ENV) else None
             pin=args.pinned_head_sha256 or ((job or {}).get('head_sha256'))
-            context=selected.load_selected_context(pin)
+            try:
+                context=selected.load_selected_resolution_context(pin,activation_binding=job)
+            finally:
+                selected.close_source_lease(job)
             identity=context['current_identity']
             matches=_resolve(query,identity,args.max_matches)
             if not matches:raise ValueError('current_ordinary_stock_not_found')
@@ -974,7 +981,8 @@ def main(horizon,argv=None):
                     'current_identity':identity,'published_snapshot':context['descriptor'],'asof':context['asof'],
                     'current_policy_binding':context.get('current_policy_binding'),
                     'generated_at':_now_taipei().isoformat(),'data_time':data_time,
-                    'version_labels':_merge_labels(context.get('version_labels'))}
+                    'version_labels':_merge_labels(context.get('version_labels')),
+                    'verification_scope':context['verification_scope']}
                 args.output_json.parent.mkdir(parents=True,exist_ok=True)
                 _write_json(args.output_json,document)
             return 0
@@ -986,20 +994,23 @@ def main(horizon,argv=None):
         if args.c0_model is None:
             binding=selected.analysis_binding()
             if binding is not None:
-                if args.pinned_head_sha256 and not os.environ.get(selected.BINDING_ENV):
-                    binding=selected.rebind_job_head(binding,args.pinned_head_sha256)
-                if args.forward_db is not None:
-                    parser.error('--forward-db 只可搭配明確的 --c0-model QA，正式單股不寫共用前瞻帳本')
-                _emit_phase(query,'data_check')
-                # Single-stock wrapper: the shared generator is unchanged; only the formal H1 payload gains the
-                # sealed pre-open block and the formal H63 payload the sealed U7 block
-                # (stock_candidate_report.write_candidate_report, before rendering).
-                with ExitStack() as overlays:
-                    overlays.enter_context(preopen.selected_h1_overlay(h1_source) if 1 in horizons else nullcontext())
-                    overlays.enter_context(h63xs.selected_h63_overlay(h63_source) if 63 in horizons else nullcontext())
-                    selected.generate_selected_reports(query,output_dir=args.output_dir,cache_dir=args.cache_dir,
-                        horizons=horizons,
-                        pinned_head_sha256=args.pinned_head_sha256,activation_binding=binding)
+                try:
+                    if args.pinned_head_sha256 and not os.environ.get(selected.BINDING_ENV):
+                        binding=selected.rebind_job_head(binding,args.pinned_head_sha256)
+                    if args.forward_db is not None:
+                        parser.error('--forward-db 只可搭配明確的 --c0-model QA，正式單股不寫共用前瞻帳本')
+                    progress={'progress_callback':lambda phase:_emit_phase(query,phase)} if os.environ.get(
+                        'DSTOCK_SINGLE_STOCK_PHASE_PROGRESS')=='1' else {}
+                    overlay_sources=selected.pin_selected_overlay_sources(h1_source=h1_source,h63_source=h63_source)
+                    with ExitStack() as overlays:
+                        overlays.enter_context(preopen.selected_h1_overlay(h1_source) if 1 in horizons else nullcontext())
+                        overlays.enter_context(h63xs.selected_h63_overlay(h63_source) if 63 in horizons else nullcontext())
+                        selected.generate_selected_reports(query,output_dir=args.output_dir,cache_dir=args.cache_dir,
+                            horizons=horizons,pinned_head_sha256=args.pinned_head_sha256,activation_binding=binding,
+                            overlay_sources=overlay_sources,**progress)
+                finally:
+                    # Also release on failure before generation; the lease finalizer is idempotent.
+                    selected.close_source_lease(binding)
                 return 0
         if h63_source=='xs':parser.error('--h63-source xs 只適用於選定模型正式路徑（C0 路徑不顯示 U7）')
         generate_estimate(horizon,query,output_dir=args.output_dir,cache_dir=args.cache_dir,max_matches=args.max_matches,model_path=args.c0_model,forward_db=args.forward_db,both_horizons=args.both_horizons,

@@ -237,6 +237,135 @@ def test_published_operation_reuses_context_but_rehashes_head_every_resolve(publ
     assert report._PARSED_EVIDENCE.get() is None
 
 
+def _published_test_bundle(payload, output_dir):
+    stored, original, reference = report._prepare_report_payload(payload, output_dir)
+    return {"schema": report._BUNDLE_V2, "payload": stored, "payload_sha256": original,
+            "original_payload_sha256": original, "stored_payload_sha256": report._digest(stored),
+            "runtime_payload_sha256": stored["runtime_payload_sha256"]}, reference
+
+
+@pytest.mark.parametrize("horizon", [1, 63])
+def test_published_sidecar_encodes_catalog_once_per_check(published_case, tmp_path, monkeypatch, horizon):
+    case = published_case
+    case.payload["horizon_sessions"] = horizon
+    for descriptor in (case.payload["snapshot_binding"]["descriptor"], case.descriptor):
+        descriptor["pinned_sources"][0]["entries"]["json_edge"] = {
+            "資料": ['"descriptor":null, \n', -0.0, None, {"z": 1.0, "a": True}]}
+        del descriptor["descriptor_sha256"]
+        descriptor["descriptor_sha256"] = report._digest(descriptor)
+    output = tmp_path / "reports"
+    expected = report._digest(case.payload)
+    real_json = report._json_bytes
+    encodings = []
+    with report._parsed_evidence_operation():
+        sidecar, reference = _published_test_bundle(case.payload, output)
+        stored = sidecar["payload"]
+        assert sidecar["original_payload_sha256"] == expected
+        reconstructed_catalog = report._resolve_descriptor_reference(reference, stored)["pinned_sources"]
+
+        def observe(value, **kwargs):
+            node = value
+            if isinstance(node, dict) and "snapshot_binding" in node:
+                node = node["snapshot_binding"].get("descriptor")
+            # Count the rebuild's catalog both alone and inside any whole-object encoding.
+            if node is reconstructed_catalog or (
+                    isinstance(node, dict) and node.get("pinned_sources") is reconstructed_catalog):
+                encodings.append(None)
+            return real_json(value, **kwargs)
+
+        monkeypatch.setattr(report, "_json_bytes", observe)
+        for supplied in (case.payload, stored):
+            encodings.clear()
+            assert report._validate_sidecar_payload(supplied, sidecar, None) == (
+                expected, sidecar["stored_payload_sha256"], reference, reference["descriptor_sha256"])
+            assert len(encodings) == 1
+        encodings.clear()
+        assert report._prepare_report_payload(stored, output) == (stored, expected, reference)
+        assert len(encodings) == 1
+    assert len(case.loads) == len(case.closes) == 1
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("horizon", [1, 63])
+def test_formal_preparation_encodes_supplied_catalog_once_and_matches_original_digest(
+        published_case, tmp_path, monkeypatch, horizon):
+    case = published_case
+    case.payload["horizon_sessions"] = horizon
+    for descriptor in (case.payload["snapshot_binding"]["descriptor"], case.descriptor):
+        descriptor["pinned_sources"][0]["entries"]["json_edge"] = {
+            "資料": ['"descriptor":null,\n', -0.0, None, {"z": 1.0, "a": True}]}
+        del descriptor["descriptor_sha256"]
+        descriptor["descriptor_sha256"] = report._digest(descriptor)
+    supplied = case.payload["snapshot_binding"]["descriptor"]
+    catalog = supplied["pinned_sources"]
+    expected_payload, expected_descriptor = report._digest(case.payload), report._digest(supplied)
+    real_json = report._json_bytes
+    encodings = []
+
+    def observe(value, **kwargs):
+        node = value
+        if isinstance(node, dict) and "snapshot_binding" in node:
+            node = node["snapshot_binding"].get("descriptor")
+        if node is catalog or (isinstance(node, dict) and node.get("pinned_sources") is catalog):
+            encodings.append(None)
+        return real_json(value, **kwargs)
+
+    monkeypatch.setattr(report, "_json_bytes", observe)
+    output = tmp_path / "reports"
+    with report._parsed_evidence_operation():
+        stored, original, reference = report._prepare_report_payload(case.payload, output)
+        assert original == expected_payload and reference["descriptor_sha256"] == expected_descriptor
+        assert len(encodings) == 1
+        assert report._digest_resolved_payload(stored, reference) == expected_payload
+        assert len(encodings) == 1  # Reconstruction does not use the caller's catalog.
+    assert len(case.loads) == len(case.closes) == 1 and not output.exists()
+
+
+def test_formal_preflight_rejects_supplied_catalog_changed_after_preparation(
+        published_case, tmp_path, monkeypatch, content_converter):
+    case = published_case
+    monkeypatch.setattr(report, "attach_report_comparison", lambda item: None)
+    monkeypatch.setattr(report, "_load_fonts", lambda: SimpleNamespace(check=lambda texts: None))
+    monkeypatch.setattr(report, "_inspect_structure", lambda *args: {"pages": 1})
+    monkeypatch.setattr(report, "_extract_if_available", lambda *args: pytest.fail("Binding must fail first"))
+
+    def render(path, payload, sections, fonts):
+        path.write_bytes(b"Isolated preflight fixture")
+        payload["snapshot_binding"]["descriptor"]["pinned_sources"][0]["entries"]["changed"] = True
+
+    monkeypatch.setattr(report, "_render_pdf", render)
+    output = tmp_path / "formal_reports"
+    with pytest.raises(report.CandidateReportError) as caught:
+        report.write_candidate_report(case.payload, output)
+    assert caught.value.code == "report_preflight_failed"
+    assert caught.value.details["validation"]["errors"][0]["code"] == "report_binding_mismatch"
+    assert not list(output.iterdir())
+    assert len(case.loads) == len(case.closes) == 1
+    assert report._PARSED_EVIDENCE.get() is report._SELECTED_CONTEXTS.get() is None
+
+
+@pytest.mark.parametrize("reseal", [False, True])
+def test_published_sidecar_rejects_mutated_cached_descriptor(published_case, tmp_path, reseal):
+    case = published_case
+    for descriptor in (case.payload["snapshot_binding"]["descriptor"], case.descriptor):
+        descriptor["pinned_sources"][0]["entries"]["typed_value"] = 1
+        del descriptor["descriptor_sha256"]
+        descriptor["descriptor_sha256"] = report._digest(descriptor)
+    with pytest.raises(report.CandidateReportError) as caught:
+        with report._parsed_evidence_operation():
+            sidecar, reference = _published_test_bundle(case.payload, tmp_path / "reports")
+            stored = sidecar["payload"]
+            descriptor = report._resolve_descriptor_reference(reference, stored)
+            descriptor["pinned_sources"][0]["entries"]["typed_value"] = 1.0
+            if reseal:
+                del descriptor["descriptor_sha256"]
+                descriptor["descriptor_sha256"] = report._digest(descriptor)
+            report._validate_sidecar_payload(stored, sidecar, None)
+    assert caught.value.code == "evidence_descriptor_mismatch"
+    assert len(case.loads) == len(case.closes) == 1
+    assert report._PARSED_EVIDENCE.get() is report._SELECTED_CONTEXTS.get() is None
+
+
 def test_borrow_miss_never_constructs_context_and_no_operation_keeps_immediate_close(published_case, tmp_path):
     case = published_case
     binding = case.payload["deployment_binding"]
@@ -403,7 +532,7 @@ def test_new_policy_bundle_contains_no_html_or_large_evidence(
         "current_value": 20.5, "unit": "倍", "項目": "本益比", "資料期間": "20261016", "本期值": "20.5（倍）",
         "比較": "自身歷史正值觀測 250 筆；累積位置 45.0%", "解讀": "完整原始固定解讀留在資料附件。", "資料日期": "20261016"}]
     comparison = copy.deepcopy(case.payload["report_comparison"])
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         "summary": ["方向與報酬分支結論不同，未合併成單一多空判斷。"], "technical": [],
         "fundamentals": ["本益比歷史位置約在中段，不能由此反推合理價。"], "flows": [],
         "context": ["海外資料僅作背景，不視為模型成因。"], "data_notes": [

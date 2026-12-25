@@ -21,6 +21,7 @@ import platform
 import re
 import tempfile
 import time
+from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -32,6 +33,7 @@ import pyarrow.json as pj
 import pyarrow.parquet as pq
 
 import stock_cache_lifecycle as cache_lifecycle
+import stock_market_daily_reader as market_daily_reader
 import stock_h63_xs_core as core
 
 CENTRAL = Path(r"D:\TWStockData\shared_market_data")
@@ -143,6 +145,8 @@ def pin_head(central: Any = CENTRAL, sha: Optional[str] = None, *, lease: bool =
             if rid not in routes:
                 continue
             compact = {k: entry.get(k) for k in ENTRY_FIELDS}
+            if "body_format" in entry:
+                compact["body_format"] = entry["body_format"]
             meta = entry.get("metadata") or {}
             compact["reason"] = meta.get("reason")
             found[rid] = compact
@@ -155,8 +159,15 @@ def pin_head(central: Any = CENTRAL, sha: Optional[str] = None, *, lease: bool =
             raise H63XsDataError("h63xs_head_unavailable", "required routes missing: " + ",".join(missing))
         holder = None
         if lease:
-            refs = [dict(root=str(root), ref={"ref": e["path"], "sha256": e["sha256"], "size": e["size"]},
-                         expand=False, route_ids=[rid]) for rid, e in found.items() if e.get("path")]
+            refs = []
+            for rid, entry in found.items():
+                if not entry.get("path"):
+                    continue
+                if market_daily_reader.is_partitioned(entry, rid):
+                    refs.extend(market_daily_reader.physical_refs(root, entry, route_id=rid))
+                else:
+                    refs.append(dict(root=str(root), ref={"ref": entry["path"], "sha256": entry["sha256"],
+                        "size": entry["size"]}, expand=False, route_ids=[rid]))
             archive = root / "_manifests" / (sha + ".json")
             if archive.is_file():
                 refs.append(dict(root=str(root), ref={"ref": archive.relative_to(root).as_posix(), "sha256": sha,
@@ -293,8 +304,7 @@ def read_route(head: PinnedHead, route: str, cache_dir: Optional[Path], *, log: 
                 return pd.read_parquet(cache)
         except (OSError, ValueError):
             pass
-    table, info = stream_json_array(_object_path(head.central, entry), columns, sha256=entry["sha256"],
-                                    size=entry.get("size"), record_count=entry.get("record_count"))
+    table, info = _read_large_route(head, entry, columns)
     info["route_id"] = route
     log[route] = info
     if cache is not None:
@@ -306,6 +316,26 @@ def read_route(head: PinnedHead, route: str, cache_dir: Optional[Path], *, log: 
     frame = table.to_pandas()
     del table
     return frame
+
+
+def _read_large_route(head: PinnedHead, entry, columns):
+    route = entry["route_id"]
+    if not market_daily_reader.is_partitioned(entry, route):
+        return stream_json_array(_object_path(head.central, entry), columns, sha256=entry["sha256"],
+                                 size=entry.get("size"), record_count=entry.get("record_count"))
+    schema = pa.schema(list(columns.items()))
+    started = time.perf_counter()
+    try:
+        records = iter(market_daily_reader.iter_rows(head.central, entry, route_id=route))
+        tables = [
+            pa.Table.from_pylist(batch, schema=schema)
+            for batch in iter(lambda: list(islice(records, 65536)), [])
+        ]
+    except (OSError, ValueError, TypeError, pa.ArrowInvalid, pa.ArrowTypeError) as exc:
+        raise H63XsDataError("h63xs_object_invalid", f"{route}: {exc}", 3) from exc
+    table = pa.concat_tables(tables) if tables else schema.empty_table()
+    return table, {"sha256": entry["sha256"], "descriptor_bytes": entry["size"], "records": table.num_rows,
+                   "seconds": round(time.perf_counter() - started, 2), "parser": "market_daily_partition"}
 
 
 def prune_object_cache(cache_dir: Path, sig: str, keep: Sequence[str] = ()) -> List[str]:
@@ -387,8 +417,7 @@ def build_supplement(out_dir: Any, *, central: Any = CENTRAL, historic_head: str
         for route, cols, name in (("finmind_price_adj", SUPPLEMENT_PRICE_COLUMNS, "price_hist.parquet"),
                                   ("official_market_daily", SUPPLEMENT_BOARD_COLUMNS, "board_hist.parquet")):
             entry = head.routes[route]
-            table, info = stream_json_array(_object_path(head.central, entry), cols, sha256=entry["sha256"],
-                                            size=entry.get("size"), record_count=entry.get("record_count"))
+            table, info = _read_large_route(head, entry, cols)
             table = table.filter(pc.match_substring_regex(table["stock_id"], r"^[1-9][0-9]{3}$"))
             reads[route] = info
             df = table.to_pandas()

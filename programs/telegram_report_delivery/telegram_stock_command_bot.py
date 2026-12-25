@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime
 from pathlib import Path
@@ -47,15 +47,15 @@ if str(SHARED_DIR) not in sys.path:
 
 
 import date_format as cd  # noqa: E402  (日期：顯示一律 YYYYMMDD，讀取兩種拼寫都收)
+from single_stock_report_paths import TELEGRAM_JOB_ROOT  # noqa: E402
 
 
 LOCAL_ENV_PATH = SUITE_DIR / ".ENV"
 
 TELEGRAM_ROOT = get_managed_path("telegram")
-DSTOCK_SINGLE_ROOT = get_managed_path("dstock_single")
 DATA_DIR = TELEGRAM_ROOT / "data"
 LOG_DIR = TELEGRAM_ROOT / "logs"
-JOBS_DIR = DSTOCK_SINGLE_ROOT / "telegram_jobs"
+JOBS_DIR = TELEGRAM_JOB_ROOT
 STATE_PATH = DATA_DIR / "stock_command_state.json"
 LOCK_PATH = DATA_DIR / "stock_command_bot.lock"
 OWNER_PATH = DATA_DIR / "stock_command_bot.owner.json"
@@ -131,6 +131,11 @@ SELECTED_SINGLE_REPORT_SCHEMA = "single-stock-selected-formal-report-v1"
 SELECTED_PROJECTION_NOT_READY_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_])selected_required_feature_projection_not_ready(?![A-Za-z0-9_])"
 )
+# The 07:15 pre-open or 07:20 H63 job published while this job was running: the first code comes from the check
+# before upload, the second from an analysis child that started after the change.
+SELECTED_OVERLAY_CHANGED_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])selected_overlay_(?:source_changed|explicit_policy_differs_from_job):H(?:1|63)(?![0-9])"
+)
 C0_ESTIMATE_REPORT_CLASS = "daily_estimate_effect_unknown"
 # tw_single_stock_c0.py NO_ESTIMATE_CLASS: the stock was excluded (stale, unknown
 # classification, calendar/253-window) and the report only states why and the data time.
@@ -138,6 +143,8 @@ C0_NO_ESTIMATE_REPORT_CLASS = "c0_no_estimate_data_time_only"
 C0_PINNED_HEAD_UNAVAILABLE = "pinned_head_unavailable_used_current"
 # Sealed H1 block written by single_stock_analysis\src\single_stock_preopen.py (開盤前版 H1 或回退原因).
 PREOPEN_H1_SCHEMA = "single-stock-preopen-h1-v1"
+PREOPEN_RETURN_RANKING_POLICY = "expected_return_desc_v1"
+PREOPEN_REPORT_RANKING_POLICY = "probability_return_profit_desc_v1"
 # Sealed H63 block written by single_stock_analysis\src\single_stock_h63_xs.py (U7 三個月相對強弱或不顯示原因；ADR-0009).
 H63_XS_SCHEMA = "single-stock-h63-xs-v1"
 H63_XS_STRENGTHS = {"relatively_strong": "相對偏強", "neutral": "中性", "relatively_weak": "相對偏弱",
@@ -249,16 +256,17 @@ class SelectedBindingIntegrityError(C0BindingIntegrityError):
 def _analysis_failure_message(
     query: str, job_id: str, error: AnalysisProcessError, *, report_already_sent: bool = False,
 ) -> str:
+    notice = None
     if SELECTED_PROJECTION_NOT_READY_PATTERN.search(str(error)):
+        notice = f"資料準備中｜{query}\n最新資料的個股查詢快取尚未備妥，請稍後重新查詢。\n"
+    elif SELECTED_OVERLAY_CHANGED_PATTERN.search(str(error)):
+        notice = f"資料剛更新｜{query}\n分析期間開盤前版或 H63 資料已更新，為避免新舊資料混用，本次不傳送，請重新查詢。\n"
+    if notice:
         report_status = (
             "本份報告尚未產生或傳送；先前已傳送的報告不受影響。"
             if report_already_sent else "尚未產生或傳送報告。"
         )
-        return (
-            f"資料準備中｜{query}\n"
-            "最新資料的個股查詢快取尚未備妥，請稍後重新查詢。\n"
-            f"{report_status}\n工作編號：{job_id}"
-        )
+        return f"{notice}{report_status}\n工作編號：{job_id}"
     return f"分析失敗｜{query}\n原因：{cd.display_text(str(error))}\n工作編號：{job_id}"
 
 
@@ -288,6 +296,26 @@ class GeneratedReport:
     output_dir: Path | None = None
     declared_paths: tuple[Path, Path] | None = None
 
+
+@dataclass(frozen=True)
+class _VerifiedSelectedPdf:
+    """Let the existing multipart builder read and send the same verified bytes."""
+
+    path: Path
+    sha256: str
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+    def read_bytes(self) -> bytes:
+        try:
+            content = self.path.read_bytes()
+        except OSError as exc:
+            raise SelectedBindingIntegrityError("正式 PDF 附件在送出時無法讀取，拒絕傳送") from exc
+        if hashlib.sha256(content).hexdigest() != self.sha256:
+            raise SelectedBindingIntegrityError("正式 PDF 附件在送出時變動，拒絕傳送")
+        return content
 
 
 @dataclass(frozen=True)
@@ -805,6 +833,15 @@ def _is_selected_binding(binding: Any) -> bool:
     return isinstance(binding, dict) and isinstance(binding.get("deployment_binding"), dict)
 
 
+def _is_formal_selected_binding(binding: Any) -> bool:
+    return (
+        _is_selected_binding(binding)
+        and binding.get("schema") == SELECTED_RUNTIME_BINDING_SCHEMA
+        and binding["deployment_binding"].get("schema") == SELECTED_DEPLOYMENT_SCHEMA
+        and binding["deployment_binding"].get("consumer_id") == "single"
+    )
+
+
 def _check_selected_deployment(binding: dict[str, Any]) -> list[dict[str, Any]]:
     """Recheck only deployment identity; keep the job's expensive context and environment."""
     try:
@@ -891,11 +928,7 @@ def analysis_environment() -> tuple[dict[str, str], dict[str, Any]]:
             or not _is_selected_binding(binding)
         ):
             raise ValueError("selected_analysis_environment_binding_invalid")
-        if selected is not None and (
-            binding.get("schema") != SELECTED_RUNTIME_BINDING_SCHEMA
-            or binding["deployment_binding"].get("schema") != SELECTED_DEPLOYMENT_SCHEMA
-            or binding["deployment_binding"].get("consumer_id") != "single"
-        ):
+        if selected is not None and not _is_formal_selected_binding(binding):
             raise ValueError("selected_analysis_environment_deployment_invalid")
     except C0BindingIntegrityError:
         raise
@@ -1038,12 +1071,19 @@ def resolve_path_under(root: Path, candidate: Path, label: str) -> Path:
     return resolved_candidate
 
 
+def _job_work_directory(job_id: str, *parts: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id) or any(Path(part).parts != (part,) for part in parts):
+        raise AnalysisProcessError("個股工作目錄名稱無效")
+    requested = JOBS_DIR.joinpath(job_id, *parts)
+    if resolve_path_under(JOBS_DIR, requested, "個股分析輸出路徑") != requested:
+        raise AnalysisProcessError("個股工作目錄含路徑轉址")
+    return requested
+
+
 def build_analysis_output_dir(job_id: str, mode: str, stamp: str) -> Path:
     if mode not in MODE_HORIZONS:
         raise AnalysisProcessError("個股分析期限只接受 H1 或 H63")
-    return resolve_path_under(
-        DSTOCK_SINGLE_ROOT, JOBS_DIR / job_id / f"{mode}_{stamp}", "個股分析輸出路徑",
-    )
+    return _job_work_directory(job_id, f"{mode}_{stamp}")
 
 
 def _path_identity(info: os.stat_result) -> tuple[int, int]:
@@ -1514,11 +1554,26 @@ def _preopen_caption_lines(block: dict[str, Any], shown: dict[str, tuple[Any, ..
         tradable = f"可交易 {tradable_rank}/{tradable_rows}" + ("（Top10）" if tradable_rank <= 10 else "")
     else:
         tradable = "不在可交易母體"
+    policy = block.get("ranking_policy")
+    rank_label = "名次"
+    values = f"開盤前版：上漲機率 {100*probability:.2f}%；預估收盤報酬 {100*expected:+.2f}%"
+    if policy == PREOPEN_REPORT_RANKING_POLICY:
+        rank_label = "名次（機率→漲幅→獲利）"
+        if "expected_profit_per_lot" in block:
+            profit = safe_number(block["expected_profit_per_lot"])
+            values += "；每張預估獲利（元）" + ("未提供" if profit is None else f"{profit:+,.2f}")
+    elif policy == PREOPEN_RETURN_RANKING_POLICY:
+        rank_label = "預估漲幅%名次"
+    gate_text = str(block.get("gate_us_up_zh") or "前一晚美股漲跌未知")
+    if policy in (PREOPEN_RETURN_RANKING_POLICY, PREOPEN_REPORT_RANKING_POLICY):
+        gate = block.get("gate_us_up")
+        gate_text = ("前一晚美股收漲" if gate is True else
+                     "前一晚美股未收漲" if gate is False else "前一晚美股漲跌未知")
     lines = [
-        f"開盤前版：上漲機率 {100*probability:.2f}%；預估收盤報酬 {100*expected:+.2f}%",
-        f"名次：全市場 {rank if isinstance(rank, int) else '未提供'}/{universe if isinstance(universe, int) else '未提供'}；{tradable}",
+        values,
+        f"{rank_label}：全市場 {rank if isinstance(rank, int) else '未提供'}/{universe if isinstance(universe, int) else '未提供'}；{tradable}",
         # 美股收盤已納入（ok）是常態不另寫；休市、缺漏等狀態照列。
-        str(block.get("gate_us_up_zh") or "前一晚美股漲跌未知") + (
+        gate_text + (
             "" if block.get("us_overnight_status") == "ok" else f"；{block.get('us_overnight_status_zh') or '美股狀態未知'}"),
     ]
     chips_note = block.get("chips_note_zh")  # t 日籌碼未更新／不完整時才有：寫最新到幾號或成功/應有數量，不阻擋
@@ -1569,12 +1624,20 @@ def _preopen_open_entry_note(value: Any, entry: dict[str, Any]) -> str:
 
 
 def _preopen_disclosure_line(block: dict[str, Any]) -> str:
-    """必要揭露（一行），依快照配方選擇；v1（含沒有 recipe 欄位的舊快照）文字與改版前相同。"""
+    """依封存區塊的配方與排名規則顯示必要揭露。"""
+    policy = block.get("ranking_policy")
+    past_ranking, ranking_note = "", ""
+    if policy == PREOPEN_REPORT_RANKING_POLICY:
+        past_ranking = "舊的機率→漲幅排序（未比獲利）："
+        ranking_note = "本榜未另回測。" + str(block.get("profit_note") or "")
+    elif policy == PREOPEN_RETURN_RANKING_POLICY:
+        past_ranking = "舊的上漲機率排序："
+        ranking_note = "預估漲幅%榜未另回測。"
     name, label = _preopen_recipe(block)
     entry = PREOPEN_DISCLOSURE_BY_RECIPE.get(name) if name is not None else None
     if entry is None:
         return ("揭露：預測下一交易日收盤相對訊號日收盤的方向；"
-                f"開盤前版配方「{label}」未知，不顯示保留期驗證數字；命中率不代表交易獲利。")
+                f"開盤前版配方「{label}」未知，不顯示保留期驗證數字；命中率不代表交易獲利。{ranking_note}")
     if entry["facts"] is None:  # v1：數字取自封存區塊，與改版前相同
         facts = block.get("disclosure") if isinstance(block.get("disclosure"), dict) else {}
         open_entry = facts.get("next_open_buy_top10_mean_daily_return")
@@ -1582,10 +1645,10 @@ def _preopen_disclosure_line(block: dict[str, Any]) -> str:
             "揭露：預測下一交易日收盤相對訊號日收盤的方向；"
             f"保留期（{facts.get('holdout_period') or entry['holdout_period']}）方向準確率{_caption_percent(facts.get('holdout_direction_accuracy'))}"
             f"（一律猜跌{_caption_percent(facts.get('always_down_accuracy'))}）、AUC {facts.get('holdout_auc', '未提供')}；"
-            f"美股收漲日可交易Top10命中{_caption_percent(facts.get('us_up_day_tradable_top10_hit_rate'))}，"
+            f"{past_ranking}美股收漲日可交易Top10命中{_caption_percent(facts.get('us_up_day_tradable_top10_hit_rate'))}，"
             f"全部日子{_caption_percent(facts.get('all_days_tradable_top10_hit_rate'))}；"
             f"隔日開盤買進Top10平均約{_caption_percent(open_entry, digits=2)}"
-            f"／日{_preopen_open_entry_note(open_entry, entry)}，命中率不代表交易獲利。"
+            f"／日{_preopen_open_entry_note(open_entry, entry)}，命中率不代表交易獲利。{ranking_note}"
         )
     facts = entry["facts"]
     open_entry = facts["next_open_buy_top10_mean_daily_return"]
@@ -1594,12 +1657,12 @@ def _preopen_disclosure_line(block: dict[str, Any]) -> str:
         f"保留期（{cd.display_day(facts['holdout_start'])}～{cd.display_day(facts['holdout_end'])}，"
         f"{facts['holdout_sessions']}個交易日）方向準確率{_caption_percent(facts['holdout_direction_accuracy'])}"
         f"（一律猜跌{_caption_percent(facts['always_down_accuracy'])}）、AUC {facts['holdout_auc']}；"
-        f"美股收漲日可交易Top10命中{_caption_percent(facts['us_up_day_tradable_top10_hit_rate'])}，"
+        f"{past_ranking}美股收漲日可交易Top10命中{_caption_percent(facts['us_up_day_tradable_top10_hit_rate'])}，"
         f"其他日子{_caption_percent(facts['other_days_tradable_top10_hit_rate'])}，"
         f"全部日子{_caption_percent(facts['all_days_tradable_top10_hit_rate'])}，"
         f"Top10預估報酬誤差（MAE）{_caption_percent(facts['tradable_top10_mae'], digits=2)}；"
         f"隔日開盤買進Top10平均約{_caption_percent(open_entry, signed=True, digits=2)}"
-        f"／日{_preopen_open_entry_note(open_entry, entry)}，命中率不代表交易獲利。"
+        f"／日{_preopen_open_entry_note(open_entry, entry)}，命中率不代表交易獲利。{ranking_note}"
     )
 
 
@@ -1975,7 +2038,7 @@ def validate_c0_no_estimate_report(
         raise C0IntegrityError("c0_report_claims_unverified_historical_or_effectiveness_status")
     prediction = payload.get("prediction")
     if (
-        "prob_up" in payload or "expected_return" in payload
+        payload.get("prob_up") is not None or payload.get("expected_return") is not None
         or (prediction is not None and (not isinstance(prediction, dict) or prediction.get("prediction_status") == "predicted"))
     ):
         raise C0IntegrityError("c0_no_estimate_report_carries_estimate")
@@ -2349,25 +2412,35 @@ class TelegramStockCommandBot:
         declared_pdf, declared_json = _validate_declared_paths(*report.declared_paths, output_dir)
         if declared_pdf != report.pdf_path.resolve() or declared_json != report.json_path.resolve():
             raise AnalysisProcessError("C0 上傳附件宣告路徑變動")
+        binding = self._job_c0_binding
         cache_key = self._selected_report_cache_key(stock, report)
         cached = getattr(self, "_verified_selected_reports", {}).get(cache_key)
-        if _is_selected_binding(self._job_c0_binding) and cached is not None and cached[0] == self._job_c0_binding:
+        if _is_selected_binding(binding) and cached is not None and cached[0] == binding:
             pdf_bytes, json_bytes = _read_report_attachments(declared_pdf, declared_json)
             if (hashlib.sha256(pdf_bytes).hexdigest(), hashlib.sha256(json_bytes).hexdigest()) != (
                 report.pdf_sha256, report.json_sha256,
             ):
                 raise AnalysisProcessError("正式 PDF/JSON附件在上傳前變動")
-            return dataclass_replace(
-                report, caption=report_caption(report.mode, stock, cached[1], self._job_caption_context()),
+            payload = cached[1]
+        else:
+            labels: list[dict[str, Any]] = []
+            _, payload, pdf_sha256, json_sha256 = _validate_generated_report(
+                report.mode, stock, output_dir, declared_pdf, declared_json, binding, labels,
             )
-        labels: list[dict[str, Any]] = []
-        _, payload, pdf_sha256, json_sha256 = _validate_generated_report(
-            report.mode, stock, output_dir, declared_pdf, declared_json,
-            self._job_c0_binding, labels,
-        )
-        if (pdf_sha256, json_sha256) != (report.pdf_sha256, report.json_sha256):
-            raise AnalysisProcessError("C0 PDF/JSON附件在上傳前變動")
-        self._note_job_labels(labels)
+            if (pdf_sha256, json_sha256) != (report.pdf_sha256, report.json_sha256):
+                raise AnalysisProcessError("C0 PDF/JSON附件在上傳前變動")
+            self._note_job_labels(labels)
+        if _is_formal_selected_binding(binding):
+            try:
+                from stock_daily_selected_deployment import verify_selected_job_overlays
+
+                if verify_selected_job_overlays(binding, horizon=MODE_HORIZONS[report.mode]) is False:
+                    raise ValueError("selected_overlay_verification_refused")
+            except Exception as exc:
+                detail = redact_sensitive_text(str(exc), getattr(self, "analysis_secret_values", ()))[:500]
+                raise SelectedBindingIntegrityError(
+                    f"正式單股 {report.mode} 疊加來源上傳前複查失敗：{detail or type(exc).__name__}"
+                ) from exc
         return dataclass_replace(
             report, caption=report_caption(report.mode, stock, payload, self._job_caption_context()),
         )
@@ -2941,6 +3014,36 @@ class TelegramStockCommandBot:
                 "detail": self._job_c0_binding.get("binding_error"),
             }])
 
+    def _bind_selected_job_overlays(self, mode: str) -> None:
+        environment, binding = self._job_analysis_env, self._job_c0_binding
+        try:
+            from stock_daily_selected_deployment import bind_selected_job_overlays
+
+            if str(ANALYSIS_DIR) not in sys.path:
+                sys.path.insert(0, str(ANALYSIS_DIR))
+            h1_source = h63_source = None
+            if mode in (MODE_H1, MODE_BOTH):
+                import single_stock_preopen
+
+                h1_source = single_stock_preopen.resolve_source(environ=environment)
+            if mode in (MODE_H63, MODE_BOTH):
+                import single_stock_h63_xs
+
+                h63_source = single_stock_h63_xs.resolve_source(environ=environment)
+            new_environment, new_binding = bind_selected_job_overlays(
+                environment, binding, h1_source=h1_source, h63_source=h63_source,
+            )
+            if not _is_formal_selected_binding(new_binding) or not isinstance(new_environment, dict) or not new_environment:
+                if new_binding is not binding:
+                    self._close_source_binding(new_binding)
+                raise ValueError("selected_job_overlay_binding_invalid")
+            self._job_analysis_env, self._job_c0_binding = new_environment, new_binding
+        except Exception as exc:
+            detail = redact_sensitive_text(str(exc), getattr(self, "analysis_secret_values", ()))[:500]
+            raise SelectedBindingIntegrityError(
+                f"正式單股 {mode} 疊加來源綁定失敗：{detail or type(exc).__name__}"
+            ) from exc
+
     @staticmethod
     def _comparison_bridge():
         if str(ANALYSIS_DIR) not in sys.path:
@@ -2953,7 +3056,17 @@ class TelegramStockCommandBot:
             return
         self._job_comparison_cache = None
         try:
-            parent = resolve_path_under(DSTOCK_SINGLE_ROOT, JOBS_DIR / job_id, "比較暫存工作路徑")
+            if _is_formal_selected_binding(getattr(self, "_job_c0_binding", None)):
+                nonce = uuid.uuid4().hex
+                owner = self._comparison_bridge().open_memory_handoff(nonce)
+                if owner is not None:
+                    context = {"memory_owner": owner, "nonce": nonce, "expected_sha256": None}
+                    self._job_comparison_cache = context
+                    index = owner.index
+                    if index == "Local\\DStockReportComparison-v1-" + nonce:
+                        context["index"] = index
+                return  # unavailable mmap means full recomputation, never a disk cache
+            parent = _job_work_directory(job_id)
             parent.mkdir(parents=True, exist_ok=True)
             nonce = uuid.uuid4().hex
             directory = parent / (".report_comparison_" + nonce)
@@ -2971,6 +3084,20 @@ class TelegramStockCommandBot:
                  if not key.casefold().startswith(REPORT_COMPARISON_CACHE_PREFIX.casefold())}
         context = getattr(self, "_job_comparison_cache", None)
         if not isinstance(context, dict) or not context or mode not in {MODE_H63, MODE_H1}:
+            return child
+        if "memory_owner" in context:
+            index, nonce, digest = (context.get(key) for key in ("index", "nonce", "expected_sha256"))
+            if not index or not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+                return child
+            if mode == MODE_H1 and (not isinstance(digest, str) or not SHA256_HEX_PATTERN.fullmatch(digest)):
+                return child  # no handoff until H63 was validated, delivered and independently bound
+            child.update({
+                REPORT_COMPARISON_CACHE_PREFIX + "INDEX": index,
+                REPORT_COMPARISON_CACHE_PREFIX + "NONCE": nonce,
+                REPORT_COMPARISON_CACHE_PREFIX + "PHASE": "write" if mode == MODE_H63 else "read",
+            })
+            if mode == MODE_H1:
+                child[REPORT_COMPARISON_CACHE_PREFIX + "READ_SHA256"] = digest
             return child
         if mode == MODE_H1 and not context.get("expected_sha256"):
             return child  # no handoff until H63 was validated and delivered
@@ -2995,16 +3122,31 @@ class TelegramStockCommandBot:
         if not context or report.mode != MODE_H63:
             return
         context["expected_sha256"] = None
-        if report.json_path is None or not SHA256_HEX_PATTERN.fullmatch(report.json_sha256):
+        memory = "memory_owner" in context
+        if (memory and not context.get("index")) or report.json_path is None or not SHA256_HEX_PATTERN.fullmatch(report.json_sha256):
             return
         try:
-            raw = report.json_path.read_bytes()
+            if memory:
+                pdf_bytes, raw = _read_report_attachments(report.pdf_path, report.json_path)
+                if hashlib.sha256(pdf_bytes).hexdigest() != report.pdf_sha256:
+                    return
+            else:
+                raw = report.json_path.read_bytes()
             if hashlib.sha256(raw).hexdigest() != report.json_sha256:
                 return
             document = json.loads(raw.decode("utf-8-sig"))
             if not isinstance(document, dict):
                 return
             payload = _selected_report_payload(document)
+            if memory:
+                if payload is None or payload.get("horizon_sessions") != MODE_HORIZONS[MODE_H63]:
+                    return
+                digest = self._comparison_bridge().memory_handoff_digest(
+                    context["memory_owner"], payload, context["nonce"],
+                )
+                if isinstance(digest, str) and SHA256_HEX_PATTERN.fullmatch(digest):
+                    context["expected_sha256"] = digest
+                return
             if payload is None:
                 payload = document
             context["expected_sha256"] = self._comparison_bridge().cache_handoff_digest(
@@ -3017,6 +3159,14 @@ class TelegramStockCommandBot:
         if context is None:
             return
         self._job_comparison_cache = None  # no environment may escape into the next job
+        if "memory_owner" in context:
+            try:
+                context["memory_owner"].close()
+            except Exception as exc:
+                LOGGER.warning("比較記憶體交接關閉失敗：%s", type(exc).__name__)
+            finally:
+                context.clear()
+            return
         try:
             directory = context["directory"]
             info = directory.lstat()
@@ -3154,7 +3304,13 @@ class TelegramStockCommandBot:
             if _is_selected_binding(self._job_c0_binding):
                 source_fields["reportClass"] = SELECTED_SINGLE_REPORT_SCHEMA
                 source_fields["selectedPublishedModelBinding"] = source_fields.pop("c0PublishedModelBinding")
+            formal_selected = _is_formal_selected_binding(self._job_c0_binding)
+            if formal_selected:
+                # The store retains its arguments; do not give it the process-local overlay pin.
+                source_fields["selectedPublishedModelBinding"] = CommandStateStore._copy(self._job_c0_binding)
             self.store.update_job(job_id, **source_fields)
+            if formal_selected:
+                self._bind_selected_job_overlays(mode)
 
             matches = self.resolve_stock(query)
             selected = choose_stock_match(query, matches)
@@ -3175,46 +3331,58 @@ class TelegramStockCommandBot:
             )
             if mode == MODE_BOTH:
                 self._begin_comparison_cache(job_id)
-            for mode_index, analysis_mode in enumerate(modes):
+            read_session = nullcontext()
+            if mode == MODE_BOTH and _is_selected_binding(self._job_c0_binding):
+                # Share parent-side reads only; the analysis children still run independently.
+                runtime = importlib.import_module("stock_daily_candidate_runtime")
+                read_session = getattr(runtime, "selected_read_session", nullcontext)()
+            with read_session:
+                for mode_index, analysis_mode in enumerate(modes):
+                    try:
+                        report = self.run_analysis_mode(
+                            job_id, selected, analysis_mode, publish_progress
+                        )
+                        checked = self.validate_report_before_upload(job_id, selected, report)
+                        if isinstance(checked, GeneratedReport):
+                            report = checked
+                        if self._job_version_labels:
+                            self.store.update_job(job_id, versionLabels=list(self._job_version_labels))
 
-                try:
-                    report = self.run_analysis_mode(
-                        job_id, selected, analysis_mode, publish_progress
-                    )
-                    checked = self.validate_report_before_upload(job_id, selected, report)
-                    if isinstance(checked, GeneratedReport):
-                        report = checked
-                    if self._job_version_labels:
-                        self.store.update_job(job_id, versionLabels=list(self._job_version_labels))
-
-                except (AnalysisProcessError, TelegramApiError):
-                    unsent_modes = list(modes[mode_index:])
-                    LOGGER.error(
-                        "個股工作模式未送出：job=%s mode=%s unsent_modes=%s",
+                    except (AnalysisProcessError, TelegramApiError):
+                        unsent_modes = list(modes[mode_index:])
+                        LOGGER.error(
+                            "個股工作模式未送出：job=%s mode=%s unsent_modes=%s",
+                            job_id,
+                            analysis_mode,
+                            unsent_modes,
+                        )
+                        self.store.update_job(job_id, unsentModes=unsent_modes)
+                        raise
+                    publish_progress({"phase": "delivery", "mode": analysis_mode})
+                    self.client.send_chat_action("upload_document")
+                    attachment = report.pdf_path
+                    if _is_formal_selected_binding(self._job_c0_binding) and isinstance(self.client, TelegramClient):
+                        attachment = _VerifiedSelectedPdf(report.pdf_path, report.pdf_sha256)
+                    try:
+                        document_result = self.client.send_document(attachment, report.caption)
+                    except SelectedBindingIntegrityError:
+                        self.store.update_job(job_id, unsentModes=list(modes[mode_index:]))
+                        raise
+                    report_already_sent = True
+                    self._record_delivery_evidence(
                         job_id,
+                        selected.code,
                         analysis_mode,
-                        unsent_modes,
+                        "document",
+                        document_result,
+                        path=report.pdf_path,
+                        json_path=report.json_path,
+                        report=report,
                     )
-                    self.store.update_job(job_id, unsentModes=unsent_modes)
-                    raise
-                publish_progress({"phase": "delivery", "mode": analysis_mode})
-                self.client.send_chat_action("upload_document")
-                document_result = self.client.send_document(report.pdf_path, report.caption)
-                report_already_sent = True
-                self._record_delivery_evidence(
-                    job_id,
-                    selected.code,
-                    analysis_mode,
-                    "document",
-                    document_result,
-                    path=report.pdf_path,
-                    json_path=report.json_path,
-                    report=report,
-                )
-                self.store.append_report(job_id, report)
-                LOGGER.info("PDF 已回傳：%s mode=%s file=%s", job_id, analysis_mode, report.pdf_path.name)
-                if analysis_mode == MODE_H63:
-                    self._promote_comparison_cache(report)
+                    self.store.append_report(job_id, report)
+                    LOGGER.info("PDF 已回傳：%s mode=%s file=%s", job_id, analysis_mode, report.pdf_path.name)
+                    if analysis_mode == MODE_H63:
+                        self._promote_comparison_cache(report)
             self.store.update_job(
                 job_id,
                 status="complete",

@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -40,6 +41,8 @@ CACHE_SEMANTICS = "published-json-row-filter-v1"
 SHARED_ROWS_LAYOUT = "keyed_plus_shared_unkeyed_v1"
 READ_ONLY_STORAGE_POLICY = "single-stock-read-only-inputs-v1"
 READ_PLAN_SCHEMA = "selected-route-read-plan-v1"
+_SELECTED_READ_SESSION = ContextVar("selected_read_session", default=None)
+_MISSING_STOCK_FIELD = object()
 _ROW_CACHE_BASES = {}
 DEFAULT_HORIZONS = (1, 5, 20, 60, 63)
 CORE_ROUTES = frozenset({"official_calendar", "finmind_stock_info", "finmind_price_adj", "official_market_daily"})
@@ -64,6 +67,45 @@ class CandidateProjectionNotReady(CandidateRuntimeError):
     """Interactive calls must not turn a cache miss into a full-market scan."""
 
 
+class _SelectedReadSession:
+    def __init__(self):
+        self.owner = os.getpid(), threading.get_ident()
+        self.buckets = {}
+
+
+def _active_selected_read_session():
+    session = _SELECTED_READ_SESSION.get()
+    return session if session is not None and session.owner == (os.getpid(), threading.get_ident()) else None
+
+
+@contextmanager
+def selected_read_session():
+    """Limit reusable source material to one explicit synchronous job."""
+    if _active_selected_read_session() is not None:
+        yield
+        return
+    session = _SelectedReadSession()
+    token = _SELECTED_READ_SESSION.set(session)
+    try:
+        yield
+    finally:
+        session.owner = None
+        for bucket in session.buckets.values():
+            bucket.clear()
+        session.buckets.clear()
+        _SELECTED_READ_SESSION.reset(token)
+
+
+def _selected_session_bucket(name):
+    session = _active_selected_read_session()
+    return None if session is None else session.buckets.setdefault(name, {})
+
+
+def _selected_single_scope(stock_ids):
+    return (_active_selected_read_session() is not None and isinstance(stock_ids, (list, tuple))
+        and len(stock_ids) == 1 and type(stock_ids[0]) is str and bool(stock_ids[0]))
+
+
 def _clean(value):
     if isinstance(value, dict):
         return {str(key): _clean(item) for key, item in value.items()}
@@ -84,9 +126,13 @@ def _clean(value):
     raise TypeError("候選產物含無法封存的值：" + type(value).__name__)
 
 
-def _canonical(value):
-    return json.dumps(_clean(value), ensure_ascii=False, sort_keys=True,
+def _canonical_json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True,
         separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _canonical(value):
+    return _canonical_json(_clean(value))
 
 
 def _sha_file(path):
@@ -616,14 +662,19 @@ def _read_consumer_cache(cache_dir, identity, scope, route, stock_ids, start, en
     with lease:
         rows = [row for row in _iter_cache_rows(path.parent.parent, document, shared_memo={})
             if _row_selected(row, route, stock_ids, start, end)]
+        use_postcheck_digest = read_only and _selected_single_scope(stock_ids)
+        # The stable post-read check also supplies the exact manifest digest.
+        manifest_sha = (_read_plan_file(root, path, "consumer", proof)["sha256"]
+            if use_postcheck_digest else _sha_file(path))
         binding = {"reader": "consumer_sealed_cache", "cache_manifest_path": str(path),
-            "cache_manifest_sha256": _sha_file(path), "rows_sha256": document["rows"]["sha256"],
+            "cache_manifest_sha256": manifest_sha, "rows_sha256": document["rows"]["sha256"],
             "shared_rows": copy.deepcopy(document.get("shared_rows") or []),
             "cached_scope": document["scope"], "predicate": scope, "source_identity": identity,
             "source_provenance": copy.deepcopy(document.get("source_provenance")),
             "sealed_read_evidence": document["sealed_read_evidence"]}
         if read_only:
-            _read_plan_file(root, path, "consumer", proof)
+            if not use_postcheck_digest:
+                _read_plan_file(root, path, "consumer", proof)
             binding["_read_only_files"] = {"manifest": proof}
         return rows, binding
 
@@ -786,17 +837,134 @@ def _read_only_native_rows(result):
         return list(iterator)
 
 
-def _read_only_stream(sources, item, route, stock_ids, start, end, *, legacy_binding=None):
+def _selected_stream_request(sources, item, route, stock_ids, start, end):
+    bucket = _selected_session_bucket("sealed_stream_rows")
+    if (bucket is None or not isinstance(stock_ids, (list, tuple)) or len(stock_ids) != 1
+            or type(stock_ids[0]) is not str or not stock_ids[0]):
+        return None
+    import date_format as cd
+    import stock_data_sources as reader
+
+    method = getattr(type(sources), "iter_selected_session_artifact_rows", None)
+    if (type(sources) is not reader.PublishedSources or not callable(method)
+            or item.get("source_kind") != "manifest_json"):
+        return None
+    descriptor = item["artifact_descriptor"]
+    partition_key = ()
+    if "body_format" in descriptor:
+        bridge = reader.market_daily_reader
+        reverify = getattr(bridge, "verify_selected_partition", None)
+        if (descriptor["body_format"] != bridge.BODY_FORMAT
+                or route not in ("official_market_daily", "finmind_price_adj")
+                or descriptor.get("route_id") != route or not callable(reverify)
+                or not callable(bridge.iter_rows)):
+            return None
+        # Bind effective arguments: an omitted route_id resolves to the entry's route.
+        # The physical read is unbounded; report dates apply only to the selected rows.
+        physical_request = (("route_id", route), ("start_date", None), ("end_date", None),
+            ("as_of", None), ("parse_float", None))
+        partition_key = ("partition_v1", physical_request, bridge.iter_rows, reverify,
+            bridge._codec, _sha_file(bridge.__file__))
+    # A keyed source can be collected once for all dates. Do not retain the entire history of global sources.
+    bounds = (start, end) if route in GLOBAL_ROUTES else (None, None)
+    if any(value is not None and (type(value) is not str or _day(value) != value) for value in bounds):
+        return None
+    key = (stock_ids[0], method, route in GLOBAL_ROUTES, _row_selected, _day, cd.iso_day_or_none,
+        reader._validate_rows_impl, reader._JSONStream.rows, reader._JSONStream.value, _sha_file(cd.__file__),
+        _cache_key((_cache_identity(item, route), _cache_provenance(item)))) + partition_key
+    prior = bucket.pop(key, None)
+    reusable = None
+    if prior is not None:
+        (low, high), receipt = prior
+        if ((low is None or bounds[0] is not None and low <= bounds[0])
+                and (high is None or bounds[1] is not None and bounds[1] <= high)):
+            reusable = (low, high), receipt
+    return bucket, key, bounds, reusable
+
+
+def _selected_stream_stock(row):
+    stock = row.get("stock_id", _MISSING_STOCK_FIELD)
+    if stock is _MISSING_STOCK_FIELD:
+        stock = row.get("data_id", _MISSING_STOCK_FIELD)
+        if stock is _MISSING_STOCK_FIELD:
+            stock = row.get("code")
+    return stock
+
+
+def _selected_stream_filter(fallback, stock, keyed, start, end):
+    # A singleton map has the same explicit and default bound, even for unkeyed rows.
+    if keyed:
+        if type(start) is dict and len(start) == 1 and stock in start:
+            start = start[stock]
+        if type(end) is dict and len(end) == 1 and stock in end:
+            end = end[stock]
+    if any(bound is not None and type(bound) is not str for bound in (start, end)):
+        return fallback
+
+    def selected(row):
+        if type(row) is not dict:
+            return fallback(row)
+        if keyed:
+            row_stock = _selected_stream_stock(row)
+            if row_stock is not None and str(row_stock) != stock:
+                return False
+        for key in ("date", "observation_date", "report_date", "date_id", "period_end"):
+            value = _day(row.get(key))
+            if value is not None:
+                return (start is None or value >= start) and (end is None or value <= end)
+        return True
+
+    return selected
+
+
+def _read_only_stream(sources, item, route, stock_ids, start, end, *, legacy_binding=None, session_commit=None):
     rows, artifacts = [], []
     descriptor = item["artifact_descriptor"]
-    with contextlib.closing(sources.iter_artifact_rows(route)) as source_iterator:
+
+    def selected(row):
+        return _row_selected(row, route, stock_ids, start, end)
+
+    prefiltered = (isinstance(stock_ids, (list, tuple)) and len(stock_ids) == 1
+        and callable(getattr(type(sources), "iter_filtered_artifact_rows", None)))
+    request = (_selected_stream_request(sources, item, route, stock_ids, start, end)
+        if session_commit is not None and prefiltered else None)
+    captured = []
+    unkeyed_partition_rows = False
+    if request is not None:
+        bucket, key, bounds, reusable = request
+        stock, keyed = stock_ids[0], route not in GLOBAL_ROUTES
+        partitioned = "body_format" in descriptor
+        selected = _selected_stream_filter(selected, stock, keyed, start, end)
+
+        def collect(row):
+            nonlocal unkeyed_partition_rows
+            if not keyed:
+                return selected(row)
+            if type(row) is dict:
+                # Keyed receipts span all dates; selection still applies the report's bounds.
+                row_stock = _selected_stream_stock(row)
+                if row_stock is None:
+                    unkeyed_partition_rows |= partitioned
+                    return True
+                return str(row_stock) == stock
+            matches = _row_selected(row, route, stock_ids, *bounds)
+            if matches and partitioned:
+                # Keep the old output for unkeyed rows, but never publish them as a stock receipt.
+                if row.get("stock_id", row.get("data_id", row.get("code"))) is None:
+                    unkeyed_partition_rows = True
+            return matches
+
+        artifact_rows = sources.iter_selected_session_artifact_rows(route, selected, item=item,
+            collect=collect, reusable=reusable[1] if reusable is not None else None, captured=captured)
+    else:
+        artifact_rows = (sources.iter_filtered_artifact_rows(route, selected) if prefiltered
+            else sources.iter_artifact_rows(route))
+    with contextlib.closing(artifact_rows) as source_iterator:
         for artifact, iterator in source_iterator:
             try:
                 if artifact.content_sha256 != descriptor["sha256"]:
                     raise CandidateRuntimeError("read_only_stream_source_hash_mismatch")
-                for row in iterator:
-                    if _row_selected(row, route, stock_ids, start, end):
-                        rows.append(row)
+                rows.extend(iterator if prefiltered else filter(selected, iterator))
                 reference = (artifact.metadata or {}).get("selected_ref") or {}
                 if (reference.get("sha256") != descriptor["sha256"]
                         or reference.get("size") != descriptor.get("size", descriptor.get("size_bytes"))):
@@ -812,6 +980,9 @@ def _read_only_stream(sources, item, route, stock_ids, start, end, *, legacy_bin
     reason = legacy_binding.get("fallback_reason") if legacy_binding is not None else "read_only_verified_stream_v1"
     if not isinstance(reason, str) or not reason:
         raise CandidateRuntimeError("read_plan_stream_reason_invalid")
+    if request is not None and not unkeyed_partition_rows and len(captured) == 1:
+        coverage = reusable[0] if reusable is not None and captured[0] is reusable[1] else bounds
+        session_commit.append((bucket, key, (coverage, captured[0])))
     return rows, {"reader": "sealed_stream_fallback", "fallback_reason": reason,
         "artifacts": artifacts, "predicate": {"stock_ids": stock_ids, "start": start, "end": end}}
 
@@ -884,11 +1055,12 @@ def _read_route_read_only(sources, item, route, stock_ids, start, end, cache_dir
         finally:
             if result is not None:
                 result.close()
+    session_commit = []
     if choice == "sealed_stream_fallback":
         if files:
             raise CandidateRuntimeError("read_plan_stream_files_invalid")
         rows, binding = _read_only_stream(sources, item, route, stock_ids, start, end,
-            legacy_binding=legacy_binding)
+            legacy_binding=legacy_binding, session_commit=session_commit)
     if choice != "consumer_sealed_cache":
         binding["source_provenance"] = _cache_provenance(item)
         if legacy and legacy_binding.get("consumer_cache") is not None:
@@ -918,6 +1090,8 @@ def _read_route_read_only(sources, item, route, stock_ids, start, end, cache_dir
     if reader_plan is not None and _cache_key(actual) != _cache_key(reader_plan):
         raise CandidateRuntimeError("read_plan_evidence_mismatch")
     binding["_selected_read_plan"] = actual
+    for bucket, key, (bounds, receipt) in session_commit:
+        bucket[key] = bounds, receipt
     return rows, binding
 
 
@@ -1061,7 +1235,7 @@ def _normalise_frame(rows):
     return frame
 
 
-def _availability(entry, item, frame, binding, stock_ids):
+def _availability(entry, item, frame, binding, stock_ids, *, days=None):
     result = copy.deepcopy(entry)
     artifact = copy.deepcopy(item["artifact_descriptor"])
     result.update(status=artifact.get("status", "unknown"), publication_status=artifact.get("status", "unknown"),
@@ -1072,7 +1246,9 @@ def _availability(entry, item, frame, binding, stock_ids):
             if "stock_id" in frame else None}, latest_data_date=None,
         historical_available_time="unknown", gaps=[])
     if "date" in frame:
-        values = [value for value in frame["date"].map(_day) if value is not None]
+        if days is None:
+            days = frame["date"].map(_day)
+        values = [value for value in days if value is not None]
         result["latest_data_date"] = max(values, default=None)
         result["first_data_date"] = min(values, default=None)
     if not len(frame):
@@ -1090,17 +1266,21 @@ def _availability(entry, item, frame, binding, stock_ids):
     return result
 
 
-def _price_panel(frames, records, windows, ends):
+def _price_panel(frames, records, windows, ends, *, price_days=None):
     import numpy as np
     import pandas as pd
     import stock_daily_price_quality as quality
-    px, board = (frames.get(route, pd.DataFrame()).copy() for route in ("finmind_price_adj", "official_market_daily"))
+    price_routes = ("finmind_price_adj", "official_market_daily")
+    px, board = (frames.get(route, pd.DataFrame()).copy() for route in price_routes)
     required_px = {"stock_id", "date", "open", "close", "spread", "Trading_Volume", "_shared_collected_at"}
     required_board = {"stock_id", "date", "market", "close", "volume"}
     if not required_px.issubset(px) or not required_board.issubset(board):
         raise CandidateRuntimeError("還原價格或同日官方行情缺少品質核對欄位；不得以原始價格補接。")
-    for frame in (px, board):
-        frame["date"] = pd.to_datetime(frame["date"].map(_day), errors="coerce")
+    for route, frame in zip(price_routes, (px, board)):
+        days = price_days.get(route) if price_days is not None else None
+        if days is None:
+            days = frame["date"].map(_day)
+        frame["date"] = pd.to_datetime(days, errors="coerce")
         if frame["date"].isna().any():
             raise CandidateRuntimeError("價格或官方行情含未知日期。")
     kept, assessments = [], []
@@ -1132,7 +1312,8 @@ def _price_panel(frames, records, windows, ends):
         close = pd.to_numeric(price["close"], errors="coerce")
         if not (np.isfinite(close) & (close > 0)).all():
             reasons.append("price_close_invalid")
-        actual = set(price["date"].dt.strftime("%Y-%m-%d"))
+        session_dates = price["date"].dt.strftime("%Y-%m-%d") if price_days is not None else None
+        actual = set(session_dates if session_dates is not None else price["date"].dt.strftime("%Y-%m-%d"))
         if actual - set(axis):
             reasons.append("price_row_outside_verified_market_axis")
         missing = sorted(set(axis) - actual)
@@ -1145,7 +1326,8 @@ def _price_panel(frames, records, windows, ends):
         if reasons:
             continue
         price["market"] = market
-        price["session_date"] = price["date"].dt.strftime("%Y-%m-%d")
+        price["session_date"] = (session_dates if session_dates is not None
+            else price["date"].dt.strftime("%Y-%m-%d"))
         price["adjusted_close"] = close
         for target, aliases in {"high": ("max",), "low": ("min",)}.items():
             if target not in price:
@@ -1237,6 +1419,9 @@ def load_candidate_inputs(stock_ids, *, context=None, consumer_id="single", cach
     sources, frames, manifest = context["sources"], {}, []
     new_cache_references, pinned_cache_identities = [], []
     ids = [str(item["stock_id"]) for item in records]
+    selected_single = read_only and _selected_single_scope(requested)
+    price_days = {} if selected_single else None
+    selected_stock_ends = {ids[0]: ends[str(records[0]["market"]).upper()]} if selected_single else None
     with _phase("read", f"{len(ids)} 檔普通股，逐來源批次讀取"):
         for entry in plan:
             route = entry["route_id"]
@@ -1259,7 +1444,8 @@ def load_candidate_inputs(stock_ids, *, context=None, consumer_id="single", cach
             if (Path(item["root"]).resolve() != PUBLISHED_ROOT.resolve()
                     or str(item.get("parent_identity") or "").lower() != snapshot["head_sha256"]):
                 raise CandidateRuntimeError("來源投影目錄與本輪封存 head 不一致，停止以免混版。")
-            pinned_cache_identities.append(_cache_identity(item, route))
+            if not selected_single:
+                pinned_cache_identities.append(_cache_identity(item, route))
             if route in {"official_calendar", "finmind_stock_info"}:
                 evidence = context["calendar_evidence"] if route == "official_calendar" else identity["binding"]
                 if read_only:
@@ -1302,19 +1488,28 @@ def load_candidate_inputs(stock_ids, *, context=None, consumer_id="single", cach
             if not read_only and binding.get("consumer_cache") is not None:
                 new_cache_references.append(binding["consumer_cache"])
             frame = _normalise_frame(rows)
+            route_days = None
             # Apply each stock's own market cutoff, even on a common batch query.
             if "stock_id" in frame and "date" in frame and route not in GLOBAL_ROUTES:
-                stock_ends = {str(value["stock_id"]): ends[str(value["market"]).upper()] for value in records}
+                stock_ends = selected_stock_ends
+                if stock_ends is None:
+                    stock_ends = {str(value["stock_id"]): ends[str(value["market"]).upper()] for value in records}
                 days = frame["date"].map(_day)
                 limits = frame["stock_id"].map(stock_ends)
-                frame = frame.loc[days.isna() | limits.isna() | (days <= limits)].copy()
+                keep = days.isna() | limits.isna() | (days <= limits)
+                frame = frame.loc[keep].copy()
+                if price_days is not None:
+                    route_days = days.loc[keep]
+                    if route in ("finmind_price_adj", "official_market_daily"):
+                        price_days[route] = route_days
             frames[route] = frame
-            manifest.append(_availability(entry, item, frame, binding, ids))
+            manifest.append(_availability(entry, item, frame, binding, ids, days=route_days))
             print(f"候選研究｜讀取｜{entry['name_zh']}｜{len(frame)} 筆", flush=True)
     if new_cache_references:
         snapshot["consumer_cache_cleanup"] = _prune_after_cache_build(
             cache_dir, new_cache_references, pinned_cache_identities)
-    panel, assessments = _price_panel(frames, records, windows, ends)
+    panel, assessments = (_price_panel(frames, records, windows, ends, price_days=price_days)
+        if price_days else _price_panel(frames, records, windows, ends))
     with _phase("features", "18 個曆月，保留缺值與未知公開時間"):
         feature_module = importlib.import_module("stock_daily_feature_catalog")
         prepared = feature_module.build_candidate_features(panel, axes, asof_by_market=ends,
@@ -1659,7 +1854,7 @@ def _predict_payloads(model, model_path, inputs, horizons, *, expected_model_sha
                 "limitations": limitations, "price_history": prices, "price_volume_unit": "股", "data_quality_assessment": quality,
                 "generated_at": datetime.now(timezone.utc).isoformat()}
             payload = _clean(payload)
-            payload["runtime_payload_sha256"] = hashlib.sha256(_canonical(payload)).hexdigest()
+            payload["runtime_payload_sha256"] = hashlib.sha256(_canonical_json(payload)).hexdigest()
             payloads.append(payload)
     return payloads
 

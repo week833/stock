@@ -52,7 +52,8 @@ programs\single_stock_analysis\tools\RUN_SINGLE_STOCK_TOMORROW_OPEN.cmd
 ```
 
 `src` 放分析與資料介面，`tests` 放測試，`tools` 放單股稽核、研究快取與操作工具。
-正式共用行情只讀 `D:\TWStockData\shared_market_data`；個股報告與狀態由
+正式共用行情只讀 `D:\TWStockData\shared_market_data`；個股報告寫入
+`D:\TWStockData\report\個股分析\c0`，快取與狀態由
 `D:\TWStockData\program_data\dstock_single` 管理。
 
 ### `programs\telegram_report_delivery`
@@ -74,7 +75,8 @@ programs\telegram_report_delivery\RUN_TESTS.cmd
 
 ### `programs\shared`
 
-放多套程式共同使用的路徑、中央資料讀取、來源轉接與環境偵測。一般檢查入口為
+放多套程式共同使用的路徑（含報告位置 `mix_report_location.py`、
+`single_stock_report_paths.py`）、中央資料讀取、來源轉接與環境偵測。一般檢查入口為
 `programs\shared\CHECK_ENV.cmd`，Python 尋找器為
 `programs\shared\find_python.cmd`。此資料夾不擁有中央市場資料，也不應自行新增
 另一套全市場下載入口。
@@ -89,13 +91,27 @@ programs\shared\RUN_PREOPEN_DAILY.cmd
 programs\shared\preopen_schedule\INSTALL_PREOPEN_SCHEDULE.ps1
 programs\shared\preopen_schedule\REMOVE_PREOPEN_SCHEDULE.ps1
 programs\shared\preopen_schedule\RUN_CENTRAL_UPDATE.ps1
+programs\shared\preopen_schedule\run_without_console.pyw
 programs\shared\preopen_schedule\PREOPEN_SCHEDULE_DEFINITION.json
 ```
 
 `RUN_PREOPEN_DAILY.cmd` 依序執行 settle、月度 train（未滿 21 個交易日自動跳過）與
 predict。`INSTALL_PREOPEN_SCHEDULE.ps1` 預設只列出計畫，註冊需
 `-Register -ConfirmRegister`；`RUN_CENTRAL_UPDATE.ps1` 只供排程呼叫外部
-`D:\TWStockUpdater` 更新中央資料（`-Mode full` 對所有啟用路由做增量更新：更新器結束碼為 10 表示部分路由完成，視為可接受、不重試；其他非 0 結束碼〔28 除外〕等 30 分鐘重試，最多 3 次。`-Mode global` 只更新國際資料路由，不重試）。
+`D:\TWStockUpdater` 更新中央資料：
+
+- `-Mode full` 對所有啟用路由做增量更新。更新器結束碼 10 表示部分路由完成，視為可接受、
+  不重試；27（本次範圍發布不完整）與 28（等待可用額度）保留原結束碼、不重試。其他非 0
+  結束碼等 30 分鐘重試，最多 3 次；更新器回報已知的本機錯誤時只等 60 秒。估計來不及在
+  330 分鐘內完成時不再重試。
+- `-Mode global` 只更新國際資料路由；失敗時等 60 秒重試 1 次（27、28 同樣不重試），只在
+  仍來得及於排程停止前完成時才重試。
+
+`run_without_console.pyw` 供 Windows 排程以不開視窗的方式執行系統的 `cmd.exe` 或
+`powershell.exe`，並回傳原結束碼；`PREOPEN_SCHEDULE_DEFINITION.json` 沒有引用它。
+07:40 的 MIX 工作定義帶 `-SendTelegram`；舊的 `MIX Telegram Report 08-00` 在定義中註明：
+先確認 07:40 的設定，再停用舊任務，之後不再註冊或啟用。
+
 詳細說明見 `programs\shared\README.md` 與
 `docs\decisions\ADR-0008-stock-daily-preopen-parallel-model.md`。
 
@@ -180,8 +196,8 @@ TWNextDayTop10\SETUP_ENV.cmd
 `一鍵次日Top10.cmd` 只轉呼叫 `RUN_TOP10.cmd`；`STOCK_TOOLS.cmd` 的 `N` 也指向
 `RUN_TOP10.cmd`。程式使用自己的 `TWNextDayTop10\.venv`，缺少時入口只提示執行
 `SETUP_ENV.cmd`，不自動安裝，也不替換根 `D:\stock\.venv`。它只推論共用已採納模型，
-不下載資料、不訓練模型；報告產物寫入 `D:\TWStockData\program_data\tw_nextday_top10`，
-Excel 另複製一份到 `TWNextDayTop10\data\reports\<日期>.xlsx` 並由入口開啟；`predict` 另寫入共用 C0 前瞻帳冊
+不下載資料、不訓練模型；報告寫入 `D:\TWStockData\report\次日Top10`：每次執行的 JSON、CSV、
+Excel、HTML 與 manifest 在 `完整報告`，根層的 `<日期>.xlsx` 由入口開啟；`predict` 另寫入共用 C0 前瞻帳冊
 `D:\TWStockData\program_data\stock_daily_c0\state\forward.sqlite3`。
 詳細說明見 `TWNextDayTop10\README.md`。
 
@@ -190,8 +206,12 @@ Excel 另複製一份到 `TWNextDayTop10\data\reports\<日期>.xlsx` 並由入�
 | 位置 | 責任與界線 |
 |---|---|
 | `D:\TWStockData\shared_market_data` | Central owner 管理的共用原始行情與參考資料 |
-| `D:\TWStockData\program_data\dstock_single` | D-stock 個股報告、快取與狀態 |
-| `D:\TWStockData\program_data\tw_nextday_top10` | 次日 Top10 的 JSON、CSV、Excel、HTML 與 manifest |
+| `D:\TWStockData\report\個股分析\c0` | D-stock 個股報告（PDF、JSON） |
+| `D:\TWStockData\report\Telegram個股` | Telegram 個股查詢的工作輸出；`早期` 是唯讀封存 |
+| `D:\TWStockData\report\次日Top10` | 次日 Top10 的 Excel；`完整報告` 放 JSON、CSV、Excel、HTML 與 manifest |
+| `D:\TWStockData\report\MIX` | MIX C0 報告與目前指標 `LATEST_C0_RUN.json` |
+| `D:\TWStockData\report\模型研究\H63` | H63 U7 的檢討文字 `review_zh.txt` |
+| `D:\TWStockData\program_data\dstock_single` | D-stock 個股的快取與狀態 |
 | `D:\TWStockData\program_data\stock_daily_preopen` | 開盤前版 H1 的模型指標、快照與前瞻帳冊 |
 | `D:\TWStockData\program_data\stock_h63_xs` | H63 U7 的模型指標、價格補充檔、每日快照與前瞻紀錄 |
 | `D:\MIX All` | 全市場分析、正式報告與 MIX 模型流程 |

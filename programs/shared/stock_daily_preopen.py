@@ -50,7 +50,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import stock_daily_preopen_data as pdata  # noqa: E402
+import stock_daily_preopen_data_v2 as pdata  # noqa: E402
 import stock_daily_preopen_features as pfeat  # noqa: E402
 from stock_daily_preopen_reader import CHIP_ROUTE_LABELS_ZH, CHIP_ROUTES, LATEST_SCHEMA, SNAPSHOT_SCHEMA, root_dir  # noqa: E402
 
@@ -1592,7 +1592,7 @@ def cmd_settle(args):
                 lookups = close_lookup_from_panel(px, dates)
                 del px
                 note = f"central_panel:{head_sha[:12]}"
-        except (OSError, ValueError, PreopenCalendarError) as exc:
+        except (OSError, ValueError, PreopenCalendarError, pdata.PreopenDataError) as exc:
             # 日曆不可用（sidecar 被汰除且目錄無可驗證檔、proof 損毀…）或價格檔讀取失敗：不結算、只重寫摘要；predict 的守門另行判定
             skipped = f"{type(exc).__name__}: {exc}"
             log(f"settle 略過（已驗證日曆不可用或價格檔讀取失敗，{len(todo):,} 列維持原狀）：{skipped}")

@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Protocol
@@ -22,13 +22,13 @@ for directory in (SUITE_DIR, SHARED_DIR):
         sys.path.insert(0, str(directory))
 import date_format as cd
 import stock_daily_contract as contract
+from mix_report_location import MIX_REPORTS_ROOT, report_reference
 from telegram_report_sender import (
     MAX_TELEGRAM_DOCUMENT_BYTES, TelegramApiError, TelegramClient, TRUE_VALUES,
     ConfigurationError, load_env_file, setting, setup_logging, validate_credentials,
 )
 
 MIX_NAMESPACE_ROOT = Path(r"D:\TWStockData\program_data\mix")
-MIX_REPORTS_ROOT = MIX_NAMESPACE_ROOT / "reports"
 MIX_POINTER_PATH = MIX_REPORTS_ROOT / "LATEST_C0_RUN.json"
 TELEGRAM_ROOT = Path(r"D:\TWStockData\services\telegram")
 DEFAULT_ENV_PATH = SUITE_DIR / ".ENV"
@@ -39,6 +39,8 @@ MIX_POINTER_SCHEMA = "mix-stock-daily-c0-current-report-v1"
 MIX_MANIFEST_SCHEMA = "mix-stock-daily-c0-manifest-v1"
 MIX_PAYLOAD_SCHEMA = "mix-stock-daily-c0-report-v1"
 MIX_STATUS = "limited_baseline_effect_unverified"
+RUN_ID_RE = re.compile(r"c0_[0-9]{8}T[0-9]{12}Z_[0-9a-f]{10}")
+FULL_MARKET_SELECTION = "current_verified_ordinary_twse_tpex"
 HORIZONS = [1, 5, 20, 60]
 # H1 model source recorded by MIX (pre-open model or the C0 fallback); H5/H20/H60 are always C0.
 H1_MODEL_SOURCES = ("preopen", "c0")
@@ -55,6 +57,10 @@ RUNTIME_FIELDS = (
 ARTIFACT_NAMES = {
     "payload": "report_payload.json", "html": "report.html",
     "input_sources": "published_inputs.json", "excel": "MIX_C0.xlsx",
+}
+SELECTED_SURFACE_ARTIFACT_NAMES = {
+    "h1_selected_forecast": "h1_selected_surface.parquet",
+    "h1_selected_lineage": "h1_selected_surface_lineage.json",
 }
 # Telegram receives the summary and the Excel report only. The manifest, the full-market payload
 # JSON (>100 MB) and the HTML (>49 MB) stay on disk; their refs are still verified before sending.
@@ -87,7 +93,7 @@ class MixReportDeferredError(MixReportError):
 
 
 class MixReportRequestMismatchError(MixReportDeferredError):
-    """An explicit operator request (``--expected-asof``) differs from the report; reported at once, never polled."""
+    """An explicit report request differs from current; reported at once, never polled."""
     retryable = False
 
 
@@ -118,6 +124,7 @@ class MixDeliveryFile:
     key: str
     size: int
     sha256: str
+    identity_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -233,15 +240,16 @@ def _verify_ref(value: object, *, label: str, root: Path, expected_name: str) ->
     if not isinstance(value["path"], str) or not value["path"]:
         raise MixReportIntegrityError(f"{label}.path 缺失")
     path = Path(value["path"])
-    if (not path.is_absolute() or not _inside(path, root)
-            or path.resolve(strict=False) != (root / expected_name).resolve(strict=False)):
-        raise MixReportIntegrityError(f"{label} 路徑不符 current run ref")
+    try:
+        physical, identity = report_reference(path, root, expected_name)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise MixReportIntegrityError(f"{label} 路徑不符 current run ref") from exc
     if type(value["size"]) is not int or value["size"] <= 0:
         raise MixReportIntegrityError(f"{label}.size 必須是正整數")
-    record = _file_record(path.resolve(strict=False), label)
+    record = _file_record(physical, label)
     if record.size != value["size"] or record.sha256 != _require_sha(value["sha256"], label):
         raise MixReportIntegrityError(f"{label} 原始 bytes size/SHA-256 不一致")
-    return record
+    return replace(record, identity_path=identity)
 
 
 def _canonical_digest(value) -> str:
@@ -276,8 +284,12 @@ def _capture_runtime():
                "data_time": None, "version_labels": [], "labels": labels}
     try:
         active = contract.load_active_c0_model(consumer_id="mix")
-        context = contract.load_c0_published_context(consumer_id="mix", runtime_binding=active)
-        binding = contract.c0_runtime_binding(context, active, consumer_id="mix")
+        context = contract.load_c0_published_context(consumer_id="mix", runtime_binding=active,
+            require_unchanged_pin=True)
+        try:
+            binding = contract.assemble_c0_runtime_binding(context, active)
+        finally:
+            context["sources"].close()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         integrity = isinstance(exc, getattr(contract, "C0IntegrityError", ()))
         _label(labels, "current_runtime_integrity_error" if integrity else "current_runtime_unavailable",
@@ -427,7 +439,7 @@ def _verify_predictions(manifest, payload, current_pairs, target, report_labels,
     seen, usable = set(), 0
     universe = payload.get("universe_policy")
     if (not isinstance(universe, Mapping)
-            or universe.get("selection") not in {"current_verified_ordinary_twse_tpex", "explicit_current_ordinary_filter"}
+            or universe.get("selection") not in {FULL_MARKET_SELECTION, "explicit_current_ordinary_filter"}
             or universe.get("training_scope_is_inference_allowlist") is not False):
         raise MixReportIntegrityError("MIX current ordinary universe contract 不符")
     ordinary, non_ordinary, excluded_pairs = _report_ordinary_identity(payload, report_labels)
@@ -492,7 +504,7 @@ def _verify_predictions(manifest, payload, current_pairs, target, report_labels,
         raise MixReportIntegrityError("producer delivery_status 不符")
 
 
-def _h1_summary_lines(manifest, payload, asof) -> tuple[str, ...]:
+def _h1_summary_lines(manifest, payload, asof, *, selected_surface=False) -> tuple[str, ...]:
     """H1 model-source lines for the summary (report-only, so part of the dedup text).
 
     Reports written before MIX recorded ``h1_model_source`` get no line, so their summary
@@ -525,21 +537,48 @@ def _h1_summary_lines(manifest, payload, asof) -> tuple[str, ...]:
                       for label in payload.get("version_labels") or []))
     if not preopen_rows or not (_same_date(meta.get("signal_date"), asof) or reused):
         raise MixReportIntegrityError("MIX 開盤前版訊號日與報告資料日不一致")
-    gate = meta.get("gate_us_up")
-    gate_text = "前一晚美股收漲" if gate is True else "前一晚美股未收漲，非建議日" if gate is False else "前一晚美股漲跌未知"
+    if selected_surface:
+        source_label = "開盤前 A"
+        model_id = info.get("model_id")
+        if isinstance(model_id, str) and model_id.strip():
+            source_label += f" {model_id.strip()}"
+        rank_basis = "依固定二維名次校正"
+        overnight_note = (
+            "；前一晚美股行情為模型輸入" if info.get("us_overnight_status") == "used_as_model_inputs" else ""
+        )
+    else:
+        source_label = "開盤前版"
+        policy = info.get("ranking_policy")
+        if policy == "probability_return_profit_desc_v1":
+            rank_basis = "依上漲機率→預估漲幅%→每張預估獲利"
+        elif policy == "expected_return_desc_v1":
+            rank_basis = "依預估漲幅%由高到低"
+        else:
+            rank_basis = "依上漲機率→預估報酬"
+        gate = meta.get("gate_us_up")
+        gate_text = "前一晚美股收漲" if gate is True else "前一晚美股未收漲" if gate is False else "前一晚美股漲跌未知"
+        if gate is False and policy not in ("expected_return_desc_v1", "probability_return_profit_desc_v1"):
+            gate_text += "，非建議日"
+        overnight_note = f"；{gate_text}"
     top = [item for item in info.get("top10") or [] if isinstance(item, Mapping)][:10]
     names = "、".join(
         str(item.get("stock_id")) + (" " + item["stock_name"].strip()
                                      if isinstance(item.get("stock_name"), str) and item["stock_name"].strip() else "")
         for item in top) or "無"
-    lines = [f"H1：開盤前版（訊號日 {cd.display_day(meta.get('signal_date'))} → 目標日 "
-             f"{cd.display_day(meta.get('target_date'))}；{gate_text}）",
+    lines = [f"H1：{source_label}（訊號日 {cd.display_day(meta.get('signal_date'))} → 目標日 "
+             f"{cd.display_day(meta.get('target_date'))}{overnight_note}）",
              # 訊號日與報告資料日已各寫一次，這裡只說明沿用。
              *(["H1 沿用較舊開盤前版：訊號日早於報告資料日，預測日期與數值維持原值"] if reused else []),
-             f"H1 可交易 Top10（依上漲機率→預估報酬）：{names}",
+             f"H1 可交易 Top10（{rank_basis}）：{names}",
              "H5／H20／H60：C0 有限基準"]
     disclosure = info.get("disclosure") if isinstance(info.get("disclosure"), Mapping) else {}
-    if isinstance(disclosure.get("summary"), str) and disclosure["summary"].strip():
+    if selected_surface:
+        details = disclosure.get("lines")
+        if isinstance(details, list):
+            disclosure_text = "\n".join(line.strip() for line in details if isinstance(line, str) and line.strip())
+            if disclosure_text:
+                lines.append(disclosure_text[:400])
+    elif isinstance(disclosure.get("summary"), str) and disclosure["summary"].strip():
         lines.append(_display_disclosure(disclosure["summary"].strip())[:400])
     return tuple(lines)
 
@@ -560,15 +599,75 @@ def _h1_reason_text(code: object) -> str:
     return f"{code}：{_HUMAN_LABELS.get(code, '其他原因，詳見原始資料')}"
 
 
-def load_mix_bundle(paths: MixSenderPaths = MixSenderPaths(), *, expected_asof="", target="") -> MixReportBundle:
+def _h1_summary_percent(value: object, *, signed=False) -> str:
+    if type(value) not in (int, float) or (not signed and not 0 <= value <= 1):
+        return "未提供"
+    try:
+        percent = value * 100.0
+    except OverflowError:
+        return "未提供"
+    if not math.isfinite(percent):
+        return "未提供"
+    text = f"{abs(percent):.2f}%"
+    if not signed or text == "0.00%":
+        return text
+    return ("-" if percent < 0 else "+") + text
+
+
+def _h1_top10_summary(payload, asof) -> str:
+    info = payload.get("h1_preopen") if payload.get("h1_model_source") == "preopen" else None
+    top = info.get("top10") if isinstance(info, Mapping) else None
+    rows = []
+    for item in top[:10] if isinstance(top, list) else ():
+        if not isinstance(item, Mapping):
+            continue
+        rank, stock_id = item.get("rank_tradable"), item.get("stock_id")
+        if type(rank) is not int or rank < 1 or not isinstance(stock_id, str) or not stock_id.strip():
+            continue
+        name = item.get("stock_name")
+        stock = stock_id.strip()
+        if isinstance(name, str) and name.strip():
+            stock += " " + name.strip()
+        rows.append(f"{rank}. {stock}｜{_h1_summary_percent(item.get('p_up'))}｜"
+                    f"{_h1_summary_percent(item.get('exp_ret'), signed=True)}")
+    if not rows:
+        return "MIX H1 Top 10｜本期未產生可交易榜單"
+
+    meta = payload["preopen_meta"]  # The signal date was already verified by _h1_summary_lines.
+    title = "MIX 次日收盤 Top 10"
+    target = cd.to_day(meta.get("target_date"))
+    if target is not None:
+        title += f"｜目標日 {cd.format_day(target)}"
+    signal, report_day = cd.to_day(meta.get("signal_date")), cd.to_day(asof)
+    if signal is not None and report_day is not None and signal < report_day:
+        title += f"｜沿用訊號日 {cd.format_day(signal)}"
+    return "\n".join((title, "上漲機率｜預估漲幅", *rows))
+
+
+def _exact_handoff(expected_run_id, expected_manifest_sha256, expected_asof):
+    if expected_run_id is None and expected_manifest_sha256 is None:
+        return False
+    if expected_run_id is None or expected_manifest_sha256 is None or not expected_asof:
+        raise MixReportIntegrityError(
+            "MIX 精確交接須同時指定 --expected-run-id、--expected-manifest-sha256、--expected-asof")
+    if not isinstance(expected_run_id, str) or not RUN_ID_RE.fullmatch(expected_run_id):
+        raise MixReportIntegrityError("--expected-run-id 不符 immutable run namespace")
+    _require_sha(expected_manifest_sha256, "--expected-manifest-sha256")
+    _require_date(expected_asof, "--expected-asof")
+    return True
+
+
+def load_mix_bundle(paths: MixSenderPaths = MixSenderPaths(), *, expected_asof="", target="",
+                    expected_run_id=None, expected_manifest_sha256=None) -> MixReportBundle:
+    exact = _exact_handoff(expected_run_id, expected_manifest_sha256, expected_asof)
     pointer_path = paths.pointer_path.resolve(strict=False)
-    if not _inside(pointer_path, paths.reports_root):
+    if pointer_path != paths.pointer_path.absolute() or not _inside(pointer_path, paths.reports_root):
         raise MixReportIntegrityError("MIX current pointer 超出 reports namespace")
     pointer_record = _file_record(pointer_path, "MIX C0 current pointer")
     pointer = _read_json(pointer_path, "MIX C0 current pointer")
     _header(pointer, MIX_POINTER_SCHEMA, "pointer")
     run_id = pointer.get("run_id")
-    if not isinstance(run_id, str) or not re.fullmatch(r"c0_[0-9]{8}T[0-9]{12}Z_[0-9a-f]{10}", run_id):
+    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
         raise MixReportIntegrityError("MIX C0 run_id 不符 immutable run namespace")
     asof = _require_date(pointer.get("as_of_date"), "pointer.as_of_date")
     if expected_asof and not _same_date(expected_asof, asof):
@@ -576,25 +675,47 @@ def load_mix_bundle(paths: MixSenderPaths = MixSenderPaths(), *, expected_asof="
         raise MixReportRequestMismatchError(
             f"--expected-asof {cd.display_day(expected_asof)} 與 MIX 報告資料日 {cd.display_day(asof)} 不符；"
             "未寄出（不等待）。不指定 --expected-asof 時會寄出此報告並標示資料日。")
+    manifest_ref = pointer.get("manifest")
+    if exact:
+        if run_id != expected_run_id:
+            raise MixReportRequestMismatchError("MIX current run_id 與 --expected-run-id 不符；未寄出")
+        if not isinstance(manifest_ref, Mapping) or manifest_ref.get("sha256") != expected_manifest_sha256:
+            raise MixReportRequestMismatchError("MIX current manifest ref 與 --expected-manifest-sha256 不符；未寄出")
     requested_target = _require_date(target, "--target") if target else ""
-    root = paths.reports_root.resolve(strict=False) / "c0" / run_id
-    manifest_record = _verify_ref(pointer.get("manifest"), label="MIX C0 manifest", root=root, expected_name="manifest.json")
+    root = paths.reports_root.absolute() / "c0" / run_id
+    manifest_record = _verify_ref(manifest_ref, label="MIX C0 manifest", root=root, expected_name="manifest.json")
     manifest = _read_json(manifest_record.path, "MIX C0 manifest")
     _header(manifest, MIX_MANIFEST_SCHEMA, "manifest", run_id=run_id, asof=asof)
     report_labels: list[dict[str, Any]] = []
     refs = manifest.get("artifacts")
     if not isinstance(refs, Mapping) or not isinstance(refs.get("payload"), Mapping):
         raise MixReportDeferredError("MIX C0 manifest 尚無 payload ref")
-    unknown = set(refs) - set(ARTIFACT_NAMES)
+    if exact and "excel" not in refs:
+        raise MixReportIntegrityError("MIX 精確交接缺少 Excel ref")
+    artifact_names = ARTIFACT_NAMES | SELECTED_SURFACE_ARTIFACT_NAMES
+    unknown = refs.keys() - artifact_names.keys()
     if unknown:
         raise MixReportIntegrityError("MIX C0 manifest 含未知 artifact ref：" + ",".join(sorted(unknown)))
     for key in ARTIFACT_NAMES:
         if key not in refs:
             _label(report_labels, "report_artifact_missing", detail={"artifact": key, "effect": "照常寄出摘要與其他報告"})
     artifacts = {key: _verify_ref(refs[key], label="MIX C0 " + key, root=root, expected_name=name)
-        for key, name in ARTIFACT_NAMES.items() if key in refs}
+        for key, name in artifact_names.items() if key in refs}
     payload = _read_json(artifacts["payload"].path, "MIX C0 payload")
     _header(payload, MIX_PAYLOAD_SCHEMA, "payload", run_id=run_id, asof=asof)
+    if exact:
+        universe = payload.get("universe_policy")
+        if (not isinstance(universe, Mapping) or universe.get("selection") != FULL_MARKET_SELECTION
+                or "requested_stock_ids" not in universe or universe["requested_stock_ids"] is not None):
+            raise MixReportIntegrityError("MIX 精確交接僅接受未指定股票代號的全市場報告")
+    selected_surface = any(
+        isinstance(metadata, Mapping) and metadata.get("model_selection_kind") == "selected_surface"
+        for metadata in (manifest.get("preopen_snapshot"), payload.get("h1_preopen"), payload.get("preopen_meta"))
+    )
+    selected_keys = SELECTED_SURFACE_ARTIFACT_NAMES.keys()
+    selected_refs = refs.keys() & selected_keys
+    if (selected_surface or selected_refs) and selected_refs != selected_keys:
+        raise MixReportIntegrityError("MIX 開盤前 A 報告必須同時提供 h1_selected_forecast 與 h1_selected_lineage")
     current = _capture_runtime()
     current_labels = current["labels"]
     runtime, current_pairs = current["binding"], current["pairs"]
@@ -605,7 +726,7 @@ def load_mix_bundle(paths: MixSenderPaths = MixSenderPaths(), *, expected_asof="
         except (TypeError, ValueError):
             _label(current_labels, "current_asof_invalid", actual=str(current["asof"]))
         if current_asof and current_asof != asof:
-            # The report is still sent; the summary shows both days (plan 2.6, default #6).
+            # The report is still sent; the difference is recorded in the delivery metadata.
             _label(current_labels, "newer_data_available" if current_asof > asof else "current_data_older_than_report",
                 recorded=asof, actual=current_asof)
     _runtime_pointer_note(paths, run_id, current_labels)
@@ -616,7 +737,7 @@ def load_mix_bundle(paths: MixSenderPaths = MixSenderPaths(), *, expected_asof="
         if not isinstance(payload.get(field), Mapping) or not payload[field]:
             _label(report_labels, "report_field_missing", detail={"field": "payload." + field})
     _verify_predictions(manifest, payload, current_pairs, requested_target, report_labels, current_labels)
-    h1_lines = _h1_summary_lines(manifest, payload, asof)
+    h1_lines = _h1_summary_lines(manifest, payload, asof, selected_surface=selected_surface)
     # Reports without h1_model_source keep the original title (and so their dedup text).
     title = ("MIX 台股每日估計（H1 開盤前版＋H5／H20／H60 C0 有限基準）"
              if payload.get("h1_model_source") == "preopen" else "MIX C0 有限基準")
@@ -650,25 +771,14 @@ def load_mix_bundle(paths: MixSenderPaths = MixSenderPaths(), *, expected_asof="
         f"報告資料日：{cd.display_day(asof)}",
         f"報告產生時間：{cd.display_clock(created_at, empty='未提供')}",
         f"資料發布時間（producer 宣告，未驗證）：{cd.display_clock(head.get('published_at'), empty='未提供')}",
-        f"報告產生時是否為最新資料：{_report_freshness_text(data_time, localized=False)}",
+        f"報告產生時是否為最新資料：{_report_freshness_text(data_time)}",
         "H=1/5/20/60 同市場交易日收盤",
         f"可用列：{payload.get('usable_prediction_count')}/{payload.get('prediction_count')}；依代號列示，非排序",
         *h1_lines,
         "效果、歷史PIT、公司行動與交易效益未驗證；目標日期空值與缺值狀態維持原報告。",
         cd.display_text("；".join(warnings))))
-    display_stable = "\n".join((
-        title,
-        f"報告資料日：{cd.display_day(asof)}",
-        f"報告產生時間：{cd.display_clock(created_at, empty='未提供')}",
-        f"資料發布時間（來源宣告，未驗證）：{cd.display_clock(head.get('published_at'), empty='未提供')}",
-        f"報告產生時是否為最新資料：{_report_freshness_text(data_time)}",
-        "估計期間：1／5／20／60 個同市場交易日收盤",
-        f"可用估計：{payload.get('usable_prediction_count')}/{payload.get('prediction_count')} 列；依代號列示，並非推薦排名",
-        *h1_lines,
-        "效果、歷史時點資料、公司行動與交易效益未驗證；目標日期空值、缺值及校準未確認狀態維持原報告。",
-        "；".join(dict.fromkeys(_human_warning(item) for item in warnings))))
-    # The historical summary text remains the dedup identity; display translations never resend it.
-    summary = display_stable + "\n" + _current_summary_line(asof, current, current_asof)
+    # Keep the historical summary key so a display change never resends a recorded item.
+    summary = _h1_top10_summary(payload, asof)
     # Every ref above is still verified locally; only the readable report itself is uploaded.
     attachments = tuple(artifacts[key] for key in DELIVERED_ARTIFACT_KEYS if key in artifacts)
     if any(item.size > MAX_TELEGRAM_DOCUMENT_BYTES for item in attachments):
@@ -676,7 +786,7 @@ def load_mix_bundle(paths: MixSenderPaths = MixSenderPaths(), *, expected_asof="
     files = (pointer_record, manifest_record, *artifacts.values())
     # Dedup identity: run_id + the run's artifact refs only (no runtime binding, no pointer bytes).
     fingerprint = _canonical_digest({"schema": MIX_PAYLOAD_SCHEMA, "run_id": run_id,
-        "refs": [(str(item.path), item.size, item.sha256) for item in (manifest_record, *artifacts.values())]})
+        "refs": [(item.identity_path, item.size, item.sha256) for item in (manifest_record, *artifacts.values())]})
     unmet = warnings + tuple(_redact_sensitive("目前:" + code) for code in _label_codes(current_labels))
     bundle = MixReportBundle(paths, pointer_path, manifest_record.path, artifacts["payload"].path,
         run_id, asof, requested_target, MIX_STATUS, attachments, files, runtime, tuple(current_pairs or ()),
@@ -765,33 +875,11 @@ _HUMAN_LABELS = {
     "preopen_declared": "開盤前版宣告目標日",
     "preopen_row_missing": "開盤前版快照無此股票",
 }
-_HUMAN_ROUTES = {
-    "official_calendar": "官方交易日曆", "official_market_daily": "官方日行情",
-    "finmind_stock_info": "股票基本資料", "finmind_price_adj": "調整股價",
-    "finmind_dividend": "股利政策", "finmind_dividend_result": "除權息結果",
-}
 
 
 def _human_label(value) -> str:
     text = str(value or "unknown")
     return _HUMAN_LABELS.get(text, _HUMAN_LABELS.get(text.upper(), "其他資料或版本狀態（詳見原始資料）"))
-
-
-def _human_warning(value) -> str:
-    """Translate only the human summary; raw warnings and receipt identities stay unchanged."""
-    text = str(value)
-    key, separator, detail = text.partition("=")
-    if key in _HUMAN_ROUTES and separator:
-        return _HUMAN_ROUTES[key] + "：" + _human_label(detail)
-    if key == "six_route_readiness" and separator:
-        return "六項資料可用狀態：" + _human_label(detail.removesuffix("（報告產生時）")) + "（報告產生時）"
-    if key in {"報告版本標示", "報告欄位標示"} and separator:
-        return key + "：" + "、".join(dict.fromkeys(_human_label(code) for code in detail.split("、")))
-    return _human_label(text)
-
-
-def _human_market(value) -> str:
-    return {"TWSE": "上市", "TPEX": "上櫃", "TPEx": "上櫃"}.get(str(value), "市場未確認")
 
 
 def _attachment_caption(attachment: MixDeliveryFile, bundle: MixReportBundle) -> str:
@@ -805,14 +893,14 @@ def _attachment_caption(attachment: MixDeliveryFile, bundle: MixReportBundle) ->
         "\n完整來源識別保留於本機報告索引。")
 
 
-def _report_freshness_text(data_time, *, localized=True) -> str:
+def _report_freshness_text(data_time) -> str:
     """The report's own data-time verdict (core_daily ``data_time``), as recorded when it was produced."""
     if not isinstance(data_time, Mapping) or not data_time.get("freshness_status"):
         return "未提供"
     status = data_time["freshness_status"]
     if status == "stale":
         stale = data_time.get("stale_markets") if isinstance(data_time.get("stale_markets"), Mapping) else {}
-        parts = [f"{_human_market(market) if localized else market} {cd.display_day(days[1])}" for market, days in sorted(stale.items())
+        parts = [f"{market} {cd.display_day(days[1])}" for market, days in sorted(stale.items())
             if isinstance(days, (list, tuple)) and len(days) > 1]
         return "否：已有較新交易日 " + ("、".join(parts) or "（未列出）")
     if status == "calendar_unverified_after":
@@ -823,27 +911,7 @@ def _report_freshness_text(data_time, *, localized=True) -> str:
                 "尚未納入（可能含休市日）")
     if status == "latest":
         return "是（依已驗證交易日曆）"
-    return _human_label(status) if localized else str(status)
-
-
-def _current_summary_line(asof: str, current: Mapping[str, Any], current_asof: str) -> str:
-    """The "目前" part of the summary; excluded from the dedup key because it changes over time."""
-    if not current.get("available"):
-        codes = "、".join(dict.fromkeys(_human_label(code) for code in _label_codes(current.get("labels")))) or "原因未確認"
-        return f"目前：無法取得目前已發布資料狀態（{codes}）；報告資料日 {cd.display_day(asof)}"
-    lines = []
-    if current_asof and current_asof != asof:
-        lines.append(f"目前：報告資料日 {cd.display_day(asof)}；目前最新資料日 {cd.display_day(current_asof)}"
-            + ("（本報告不是最新資料）" if current_asof > asof else ""))
-    else:
-        lines.append(f"目前：最新資料日與報告相同（{cd.display_day(asof)}）")
-    readiness = current.get("readiness")
-    if isinstance(readiness, Mapping) and readiness.get("ready") is not True:
-        lines.append("目前六項資料可用狀態：" + _human_label(readiness.get("status")))
-    codes = [code for code in _label_codes(current.get("labels")) if code not in {"newer_data_available"}]
-    if codes:
-        lines.append("目前與報告的差異標示：" + "、".join(dict.fromkeys(_human_label(code) for code in codes)))
-    return "\n".join(lines)
+    return str(status)
 
 
 def _runtime_pointer_note(paths: MixSenderPaths, run_id: str, labels: list) -> None:
@@ -865,6 +933,8 @@ def _runtime_pointer_note(paths: MixSenderPaths, run_id: str, labels: list) -> N
 
 def _verify_file_readbacks(bundle):
     for record in bundle.verified_files:
+        if record.path.resolve(strict=False) != record.path:
+            raise MixReportIntegrityError("MIX same-job artifact path redirected：" + record.label)
         actual = _file_record(record.path, record.label)
         if actual.size != record.size or actual.sha256 != record.sha256:
             raise MixReportIntegrityError("MIX same-job artifact changed：" + record.label)
@@ -993,9 +1063,13 @@ def _release_lock(path: Path) -> None:
 
 def deliver_mix_bundle(bundle, client: MixTelegramSender, state_path: Path, *, force=False):
     preupload_labels = _validate_preupload(bundle)
+    return _deliver_verified_mix_bundle(bundle, client, state_path, preupload_labels, force=force)
+
+
+def _deliver_verified_mix_bundle(bundle, client, state_path, preupload_labels, *, force=False):
     state = _load_state(state_path)
     existing = state["deliveries"].get(bundle.fingerprint)
-    # The key covers the report-only text; the time-varying "目前" line never changes it.
+    # The key covers the legacy report-only text, not the rendered Top 10.
     summary_key = "summary:" + hashlib.sha256((bundle.summary_key_text or bundle.summary_text).encode("utf-8")).hexdigest()
     expected_keys = {summary_key, *(item.key for item in bundle.attachments)}
     reopen_labels: list[dict[str, Any]] = []
@@ -1006,9 +1080,10 @@ def deliver_mix_bundle(bundle, client: MixTelegramSender, state_path: Path, *, f
         existing, reopen_label = _reopen_corrupt_complete(existing, expected_keys, problem)
         reopen_labels.append(reopen_label)
     entry = dict(existing) if isinstance(existing, Mapping) and not force else {}
+    manifest_record = next(item for item in bundle.verified_files if item.path == bundle.manifest_path)
     entry.update({"status": "in_progress", "report_delivery_status": "in_progress", "profile": "C0",
-        "run_id": bundle.run_id, "manifest_path": str(bundle.manifest_path),
-        "manifest_sha256": next(item.sha256 for item in bundle.verified_files if item.path == bundle.manifest_path),
+        "run_id": bundle.run_id, "manifest_path": manifest_record.identity_path,
+        "manifest_sha256": manifest_record.sha256,
         "expected_asof": bundle.expected_asof, "horizons": HORIZONS, "runtime_binding": bundle.runtime_binding,
         "formal_model_qualified": False, "unmet_conditions": list(bundle.unmet_conditions),
         "report_asof": bundle.expected_asof, "report_created_at": bundle.report_created_at,
@@ -1065,6 +1140,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--lock", type=Path, default=DEFAULT_LOCK_PATH)
     parser.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
     parser.add_argument("--expected-asof", default="", help=f"資料日 {cd.DATE_HELP}")
+    parser.add_argument("--expected-run-id", help="精確交接的 current run ID")
+    parser.add_argument("--expected-manifest-sha256", help="精確交接的 current manifest SHA-256")
     parser.add_argument("--target", default="", help=f"顯式核 H1 目標日期 {cd.DATE_HELP}；預設允許空值")
     parser.add_argument("--max-wait-seconds", type=float, default=4 * 60 * 60,
         help=f"報告尚未產生時最多等待秒數；0 表示使用預設上限 {ZERO_WAIT_CAP_SECONDS} 秒（30 分鐘），逾時 exit 4")
@@ -1098,6 +1175,9 @@ def _peek_report_days(paths) -> str:
 
 
 def _load_bundle_with_wait(args, paths):
+    if _exact_handoff(args.expected_run_id, args.expected_manifest_sha256, args.expected_asof):
+        return load_mix_bundle(paths, expected_asof=args.expected_asof, target=args.target,
+            expected_run_id=args.expected_run_id, expected_manifest_sha256=args.expected_manifest_sha256)
     # ``--max-wait-seconds 0`` (the 08:00 schedule) used to poll forever; it is capped at 30 minutes.
     wait_seconds = args.max_wait_seconds if args.max_wait_seconds > 0 else ZERO_WAIT_CAP_SECONDS
     deadline = time.monotonic() + wait_seconds
@@ -1117,6 +1197,9 @@ def _load_bundle_with_wait(args, paths):
 
 
 def run(args):
+    exact = _exact_handoff(args.expected_run_id, args.expected_manifest_sha256, args.expected_asof)
+    if exact and (args.force or args.check_telegram):
+        raise MixReportIntegrityError("MIX 精確交接不可搭配 --force 或 --check-telegram")
     setup_logging(args.log_dir, LOGGER)
     paths = MixSenderPaths(state_path=args.state.resolve(strict=False), lock_path=args.lock.resolve(strict=False), log_dir=args.log_dir.resolve(strict=False))
     if args.check_telegram:
@@ -1133,13 +1216,18 @@ def run(args):
         return 0
     _claim_lock(paths.lock_path)
     try:
+        if exact:
+            preupload_labels = _validate_preupload(bundle)
         env = load_env_file(args.env)
         if setting(env, "TELEGRAM_DELIVERY_ENABLED").lower() not in TRUE_VALUES:
             raise MixReportDeferredError("Telegram delivery 未啟用")
         token, chat_id = setting(env, "TELEGRAM_BOT_TOKEN"), setting(env, "TELEGRAM_CHAT_ID")
         validate_credentials(token, chat_id)
         client = TelegramClient(token, chat_id)
-        delivered, count = deliver_mix_bundle(bundle, client, paths.state_path, force=args.force)
+        if exact:
+            delivered, count = _deliver_verified_mix_bundle(bundle, client, paths.state_path, preupload_labels)
+        else:
+            delivered, count = deliver_mix_bundle(bundle, client, paths.state_path, force=args.force)
         LOGGER.info("MIX C0 delivery：run_id=%s delivered=%s messages=%d", bundle.run_id, delivered, count)
         return 0
     finally:

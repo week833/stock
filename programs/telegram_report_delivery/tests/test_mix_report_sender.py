@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -16,6 +17,7 @@ if str(SUITE_DIR) not in sys.path:
     sys.path.insert(0, str(SUITE_DIR))
 
 import mix_report_sender as sender
+import mix_report_location as location
 
 
 def test_sender_resolves_shared_runtime_directory() -> None:
@@ -78,7 +80,7 @@ def test_0800_entrypoints_are_mix_only() -> None:
     assert definition["publication_contract"]["selection_policy"] == "formal_only"
     assert definition["publication_contract"]["no_action_action"] == "reject_no_action_report"
     assert definition["publication_contract"]["source"] == (
-        r"D:\TWStockData\program_data\mix\reports\LATEST_C0_RUN.json"
+        r"D:\TWStockData\report\MIX\LATEST_C0_RUN.json"
     )
     # The schedule definition must name exactly the pointer the sender reads.
     assert definition["publication_contract"]["source"] == str(sender.MIX_POINTER_PATH)
@@ -99,12 +101,7 @@ def test_scheduled_zero_wait_does_not_timeout_immediately(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(sender, "load_mix_bundle", fake_load)
     monkeypatch.setattr(sender.time, "sleep", lambda _: None)
-    args = SimpleNamespace(
-        max_wait_seconds=0,
-        poll_seconds=1,
-        expected_asof="",
-        target="",
-    )
+    args = sender._parser().parse_args(["--max-wait-seconds", "0", "--poll-seconds", "1"])
     assert sender._load_bundle_with_wait(args, None) is ready
     assert attempts == 3
 
@@ -121,12 +118,7 @@ def test_positive_wait_remains_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sender, "load_mix_bundle", fake_load)
     monkeypatch.setattr(sender.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(sender.time, "sleep", lambda _: None)
-    args = SimpleNamespace(
-        max_wait_seconds=1,
-        poll_seconds=1,
-        expected_asof="",
-        target="",
-    )
+    args = sender._parser().parse_args(["--max-wait-seconds", "1", "--poll-seconds", "1"])
     with pytest.raises(sender.MixReportDeferredError, match="formal report pending"):
         sender._load_bundle_with_wait(args, None)
     assert attempts == 1
@@ -139,6 +131,14 @@ def test_manual_sender_default_is_bounded_and_zero_requires_explicit_argument() 
 
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _tamper_same_size_mtime(path: Path) -> None:
+    stat = path.stat()
+    raw = path.read_bytes()
+    path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert (path.stat().st_size, path.stat().st_mtime_ns) == (stat.st_size, stat.st_mtime_ns)
 
 
 def _record(path: Path) -> dict[str, Any]:
@@ -278,6 +278,7 @@ def make_c0_fixture(
         "usable_prediction_count": len(predictions),
         "universe_policy": {
             "selection": "current_verified_ordinary_twse_tpex",
+            "requested_stock_ids": None,
             "training_scope_is_inference_allowlist": False,
         },
         "coverage": {
@@ -366,9 +367,8 @@ def test_c0_current_bundle_verifies_same_run_refs_and_lists_attachments(
     }
     assert bundle.current_positive_pairs == tuple(sorted(C0_PAIRS))
     assert bundle.current_asof == C0_ASOF
-    assert "報告資料日：20260821" in bundle.summary_text
-    assert "目前：最新資料日與報告相同（20260821）" in bundle.summary_text
-    assert "報告產生時是否為最新資料：是（依已驗證交易日曆）" in bundle.summary_text
+    assert "報告資料日：20260821" in bundle.summary_key_text
+    assert "報告產生時是否為最新資料：是（依已驗證交易日曆）" in bundle.summary_key_text
     # Report fields the fixture does not carry (adoption fields) are labels, never a gate.
     assert "report_field_missing" in _codes(bundle.version_labels)
     assert "newer_data_available" not in _codes(bundle.version_labels)
@@ -480,7 +480,6 @@ def test_c0_newer_published_data_is_a_label_and_the_report_is_still_sent(
     newer = [item for item in bundle.version_labels if item["code"] == "newer_data_available"]
     assert newer and newer[0]["recorded"] == C0_ASOF and newer[0]["actual"] == "2026-08-24"
     assert bundle.expected_asof == C0_ASOF and bundle.current_asof == "2026-08-24"
-    assert "目前：報告資料日 20260821；目前最新資料日 20260824（本報告不是最新資料）" in bundle.summary_text
     assert "目前:newer_data_available" in bundle.unmet_conditions
     # The dedup identity and the report-only summary never depend on the current state.
     assert bundle.fingerprint == same_day.fingerprint
@@ -492,8 +491,7 @@ def test_c0_unavailable_current_runtime_is_a_label(tmp_path: Path, monkeypatch: 
     use_current(monkeypatch, available=False)
     bundle = sender.load_mix_bundle(paths)
     assert "current_runtime_unavailable" in _codes(bundle.version_labels)
-    # The human summary shows the translated label; the raw code stays in version_labels.
-    assert "目前：無法取得目前已發布資料狀態（目前已發布資料暫時無法讀取）；報告資料日 20260821" in bundle.summary_text
+    assert "目前:current_runtime_unavailable" in bundle.unmet_conditions
 
 
 def test_c0_runtime_pointer_naming_another_run_is_labelled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -514,9 +512,177 @@ def test_c0_expected_asof_mismatch_is_reported_at_once_without_polling(
         sender.load_mix_bundle(paths, expected_asof="2026-08-24")
     assert raised.value.retryable is False
     monkeypatch.setattr(sender.time, "sleep", lambda _: pytest.fail("a request mismatch must not be polled"))
-    args = SimpleNamespace(max_wait_seconds=60, poll_seconds=1, expected_asof="20260824", target="")
+    args = sender._parser().parse_args(["--max-wait-seconds", "60", "--poll-seconds", "1", "--expected-asof", "20260824"])
     with pytest.raises(sender.MixReportRequestMismatchError):
         sender._load_bundle_with_wait(args, paths)
+
+
+def _handoff_args(files, *extra):
+    return sender._parser().parse_args([
+        "--expected-asof", C0_ASOF, "--expected-run-id", C0_RUN_ID,
+        "--expected-manifest-sha256", _sha(files["manifest"]), *extra,
+    ])
+
+
+def _isolate_handoff_run(monkeypatch, paths):
+    monkeypatch.setattr(sender, "MixSenderPaths", lambda **kw: paths)
+    monkeypatch.setattr(sender, "setup_logging", lambda *args: None)
+    monkeypatch.setattr(sender, "load_env_file", lambda _: pytest.fail("must not read credentials"))
+    monkeypatch.setattr(sender.time, "sleep", lambda _: pytest.fail("exact handoff must not wait"))
+
+
+def test_exact_handoff_retains_bundle_and_existing_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    paths, files = make_c0_fixture(tmp_path, monkeypatch)
+    old = sender.load_mix_bundle(paths)
+    assert sender.deliver_mix_bundle(old, RecordingTelegram(), paths.state_path) == (True, 2)
+    receipt = paths.state_path.read_bytes()
+    exact = sender._load_bundle_with_wait(_handoff_args(files), paths)
+    assert exact == old
+    assert sender.deliver_mix_bundle(exact, UnusedTelegram(), paths.state_path) == (False, 0)
+    assert paths.state_path.read_bytes() == receipt
+    _isolate_handoff_run(monkeypatch, paths)
+    assert sender.run(_handoff_args(files, "--verify-only")) == 0
+
+
+@pytest.mark.parametrize("field,value", [
+    ("expected_asof", ""), ("expected_run_id", None), ("expected_manifest_sha256", None),
+    ("expected_run_id", ""), ("expected_manifest_sha256", ""), ("force", True), ("check_telegram", True),
+])
+def test_exact_handoff_rejects_invalid_arguments(tmp_path, monkeypatch, field, value):
+    paths, files = make_c0_fixture(tmp_path, monkeypatch)
+    _isolate_handoff_run(monkeypatch, paths)
+    monkeypatch.setattr(sender, "load_mix_bundle", lambda *a, **kw: pytest.fail("invalid request read report"))
+    args = _handoff_args(files)
+    setattr(args, field, value)
+    with pytest.raises(sender.MixReportIntegrityError):
+        sender.run(args)
+
+
+@pytest.mark.parametrize("case,error,match", [
+    ("missing", sender.MixReportDeferredError, "current pointer"),
+    ("old_day", sender.MixReportRequestMismatchError, "報告資料日"),
+    ("other_run", sender.MixReportRequestMismatchError, "--expected-run-id"),
+    ("other_ref", sender.MixReportRequestMismatchError, "--expected-manifest-sha256"),
+    ("bad_manifest_bytes", sender.MixReportIntegrityError, "size/SHA-256"),
+    ("no_excel_ref", sender.MixReportIntegrityError, "Excel ref"),
+    ("no_excel_file", sender.MixReportDeferredError, "excel"),
+    ("filtered", sender.MixReportIntegrityError, "全市場報告"),
+    ("requested_ids", sender.MixReportIntegrityError, "全市場報告"),
+    ("missing_selection_evidence", sender.MixReportIntegrityError, "全市場報告"),
+])
+def test_exact_handoff_rejects_before_current_runtime_or_credentials(tmp_path, monkeypatch, case, error, match):
+    def edit_payload(payload):
+        universe = payload["universe_policy"]
+        if case == "filtered":
+            universe["selection"] = "explicit_current_ordinary_filter"
+        if case == "requested_ids":
+            universe["requested_stock_ids"] = ["2330"]
+        if case == "missing_selection_evidence":
+            del universe["requested_stock_ids"]
+
+    paths, files = make_c0_fixture(tmp_path, monkeypatch, payload_update=edit_payload,
+        omit_artifacts=("excel",) if case == "no_excel_ref" else ())
+    _isolate_handoff_run(monkeypatch, paths)
+    monkeypatch.setattr(sender, "_capture_runtime", lambda: pytest.fail("invalid report read current runtime"))
+    args = _handoff_args(files)
+    if case == "missing":
+        files["pointer"].unlink()
+    elif case == "old_day":
+        args.expected_asof = "20260824"
+    elif case == "other_run":
+        args.expected_run_id = C0_RUN_ID[:-1] + "0"
+    elif case == "other_ref":
+        args.expected_manifest_sha256 = "0" * 64
+    elif case == "bad_manifest_bytes":
+        _tamper_same_size_mtime(files["manifest"])
+    elif case == "no_excel_file":
+        files["excel"].unlink()
+    with pytest.raises(error, match=match):
+        sender.run(args)
+
+
+def test_exact_handoff_rechecks_pointer_before_credentials(tmp_path, monkeypatch):
+    paths, files = make_c0_fixture(tmp_path, monkeypatch)
+    _isolate_handoff_run(monkeypatch, paths)
+
+    def switch_pointer(_):
+        pointer = json.loads(files["pointer"].read_text(encoding="utf-8"))
+        pointer["run_id"] = C0_RUN_ID[:-1] + "0"
+        _write_json(files["pointer"], pointer)
+
+    monkeypatch.setattr(sender, "_claim_lock", switch_pointer)
+    monkeypatch.setattr(sender, "_release_lock", lambda _: None)
+    with pytest.raises(sender.MixReportIntegrityError, match="same-job artifact changed"):
+        sender.run(_handoff_args(files))
+
+
+def test_capture_reuses_only_the_round_context_and_closes_reader(tmp_path, monkeypatch):
+    capture_runtime = sender._capture_runtime
+    paths, _ = make_c0_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(sender, "_capture_runtime", capture_runtime)
+    calls = []
+
+    def load_active(*, consumer_id):
+        assert consumer_id == "mix"
+        active = dict.fromkeys(sender.contract._DUAL_BINDING_KEYS)
+        active.update(artifact_binding={"sha256": str(len(calls))}, pointer_binding={},
+                      policy_binding={}, contract_adoption_verified=True)
+        calls.append(("active", active))
+        return active
+
+    class Reader:
+        def close(self):
+            calls.append(("closed", self))
+
+    def context(*, consumer_id, runtime_binding, require_unchanged_pin):
+        assert consumer_id == "mix" and require_unchanged_pin is True
+        assert calls[-1] == ("active", runtime_binding)
+        reader = Reader()
+        calls.append(("context", reader))
+        records = [{"stock_id": "2330", "market": "TWSE"}] if len(calls) == 2 else [
+            {"stock_id": "2330", "market": "TWSE"}, {"stock_id": "6488", "market": "TPEX"}]
+        return {"sources": reader, "asof": C0_ASOF,
+            "descriptor": {"snapshot_fingerprint": str(len(calls)), "sources": []},
+            "current_identity": {"binding": {}, "records": records},
+            "calendar_evidence": {"binding": {}, "calendar_verified_by_market": {}},
+            "application_scope": {"binding": {}, "capture_binding": {}},
+            "required_route_evidence": {}, "readiness": {}}
+
+    monkeypatch.setattr(sender.contract, "load_active_c0_model", load_active)
+    monkeypatch.setattr(sender.contract, "load_c0_published_context", context)
+    bundle = sender.load_mix_bundle(paths)
+    labels = sender._validate_preupload(bundle)
+    assert [kind for kind, _ in calls] == ["active", "context", "closed", "active", "context", "closed"]
+    assert calls[1][1] is calls[2][1] and calls[4][1] is calls[5][1]
+    assert calls[1][1] is not calls[4][1]
+    assert _codes(labels) == ["current_runtime_changed_before_upload", "current_identity_changed_before_upload"]
+
+    def reject_assembly(*_):
+        raise sender.contract.C0IntegrityError("injected pin mismatch")
+
+    monkeypatch.setattr(sender.contract, "assemble_c0_runtime_binding", reject_assembly)
+    failed = sender._capture_runtime()
+    assert failed["binding"] is None and _codes(failed["labels"]) == ["current_runtime_integrity_error"]
+    assert calls[-2] == ("context", calls[-1][1]) and calls[-1][0] == "closed"
+
+
+@pytest.mark.parametrize("proof", [{"repinned": True}, {"descriptor_refreshed": True}])
+def test_strict_context_entry_rejects_repin_or_catalog_mismatch(proof):
+    class Reader:
+        def projection_artifacts(self):
+            raise AssertionError("not needed for the entry pin")
+
+        def snapshot_descriptor(self):
+            return {}
+
+        def descriptor(self):
+            return {"sources": [], "snapshot_fingerprint": "original"}
+
+        def validate_pinned_context(self, snapshot):
+            return proof
+
+    with pytest.raises(sender.contract.C0IntegrityError, match="pin_changed"):
+        sender.contract._published_sources(Reader(), require_unchanged_pin=True)
 
 
 def test_c0_explicit_target_requires_a_matching_h1_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -679,8 +845,8 @@ def test_c0_delivery_is_idempotent_and_records_report_and_current_data_days(
     client = RecordingTelegram()
     assert sender.deliver_mix_bundle(bundle, client, paths.state_path) == (True, 2)
     assert sender.deliver_mix_bundle(bundle, client, paths.state_path) == (False, 0)
-    assert len(client.messages) == 1 and "MIX C0 有限基準" in client.messages[0]
-    assert [path.name for path, _ in client.documents] == [item.path.name for item in bundle.attachments]
+    assert client.messages == [NO_H1_TOP10]
+    assert [path.name for path, _ in client.documents] == ["MIX_C0.xlsx"]
     assert all("報告資料日：20260821" in caption for _, caption in client.documents)
     state = json.loads(paths.state_path.read_text(encoding="utf-8"))
     entry = state["deliveries"][bundle.fingerprint]
@@ -690,6 +856,41 @@ def test_c0_delivery_is_idempotent_and_records_report_and_current_data_days(
     assert entry["formal_model_qualified"] is False
     assert len(entry["messages"]) == 2 and all(item["message_id"] > 0 for item in entry["messages"])
     assert state["last_complete_fingerprint"] == bundle.fingerprint
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_moving_sealed_run_preserves_complete_and_partial_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool,
+) -> None:
+    old_paths, _ = make_c0_fixture(tmp_path, monkeypatch)
+    old_bundle = sender.load_mix_bundle(old_paths)
+    # Record a legacy-key receipt with the old long text before switching to the short message.
+    assert _summary_key(old_bundle) == f"summary:{PRE_H1_SUMMARY_KEY_SHA256}"
+    old_bundle = replace(old_bundle, summary_text=old_bundle.summary_key_text)
+    if partial:
+        with pytest.raises(sender.MixReportIntegrityError, match="message_id"):
+            sender.deliver_mix_bundle(old_bundle, RecordingTelegram(missing="document"), old_paths.state_path)
+    else:
+        sender.deliver_mix_bundle(old_bundle, RecordingTelegram(), old_paths.state_path)
+    sealed_state = old_paths.state_path.read_bytes()
+
+    new_root = tmp_path / "central_reports"
+    monkeypatch.setattr(location, "MIX_REPORTS_ROOT", new_root)
+    monkeypatch.setattr(location, "LEGACY_MIX_REPORTS_ROOT", old_paths.reports_root)
+    old_paths.reports_root.rename(new_root)
+    new_paths = replace(old_paths, reports_root=new_root, pointer_path=new_root / old_paths.pointer_path.name)
+    new_bundle = sender.load_mix_bundle(new_paths)
+
+    assert new_bundle.fingerprint == old_bundle.fingerprint
+    assert new_bundle.summary_key_text == old_bundle.summary_key_text
+    assert new_bundle.manifest_path == new_root / "c0" / C0_RUN_ID / "manifest.json"
+    assert new_bundle.attachments[0].path.parent == new_bundle.manifest_path.parent
+    retry = RecordingTelegram()
+    assert sender.deliver_mix_bundle(new_bundle, retry, new_paths.state_path) == (partial, int(partial))
+    assert not retry.messages
+    assert len(retry.documents) == int(partial)
+    if not partial:
+        assert new_paths.state_path.read_bytes() == sealed_state
 
 
 def test_c0_newer_data_after_delivery_does_not_resend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -852,6 +1053,7 @@ def test_unexpected_error_is_logged_and_still_raised(tmp_path: Path, monkeypatch
     log_dir = tmp_path / "telegram" / "logs"
     monkeypatch.setattr(sender, "TELEGRAM_ROOT", tmp_path / "telegram")
     monkeypatch.setattr(sys, "argv", ["mix_report_sender.py", "--dry-run", "--log-dir", str(log_dir),
+                                      "--env", str(tmp_path / "telegram" / "fixture.env"),
                                       "--state", str(tmp_path / "telegram" / "state.json"),
                                       "--lock", str(tmp_path / "telegram" / "mix.lock")])
 
@@ -888,21 +1090,45 @@ def test_c0_artifact_changed_after_verification_blocks_upload(
 ) -> None:
     paths, files = make_c0_fixture(tmp_path, monkeypatch)
     bundle = sender.load_mix_bundle(paths)
-    files["excel"].write_bytes(b"xlsx-changed-after-verification")
+    _tamper_same_size_mtime(files["excel"])
     client = RecordingTelegram()
     with pytest.raises(sender.MixReportIntegrityError, match="same-job artifact changed"):
         sender.deliver_mix_bundle(bundle, client, paths.state_path)
     assert client.messages == [] and client.documents == []
 
 
+def test_c0_same_size_mtime_change_after_summary_blocks_attachment(tmp_path, monkeypatch):
+    paths, files = make_c0_fixture(tmp_path, monkeypatch)
+    bundle = sender.load_mix_bundle(paths)
+
+    class TamperingClient(RecordingTelegram):
+        def send_message(self, text):
+            result = super().send_message(text)
+            _tamper_same_size_mtime(files["excel"])
+            return result
+
+    client = TamperingClient()
+    with pytest.raises(sender.MixReportIntegrityError, match="same-job artifact changed"):
+        sender.deliver_mix_bundle(bundle, client, paths.state_path)
+    assert client.messages == [bundle.summary_text] and not client.documents
+    entry = sender._load_state(paths.state_path)["deliveries"][bundle.fingerprint]
+    assert entry["report_delivery_status"] == "in_progress"
+    assert entry["sent_items"] == [_summary_key(bundle)]
+
+
 # ------------------------------------------------------------------------------------------------------------------
 # H1 model source (MIX shows the pre-open model on H1 when its snapshot is fresh, else the C0 fallback).
-# Reports without ``h1_model_source`` keep their exact summary text, so earlier deliveries are never resent.
+# Reports without ``h1_model_source`` keep their exact summary key, so earlier deliveries are never resent.
 # ------------------------------------------------------------------------------------------------------------------
 # summary_key_text SHA-256 of the base fixture, computed with the sender before the H1 lines existed.
 PRE_H1_SUMMARY_KEY_SHA256 = "d4bcaf8dce985523fafc68772a0e70cf1806fa624c80aba2ac7e5589e3f6247a"
-H1_TOP10 = [{"rank_tradable": 1, "stock_id": "2330", "market": "TWSE", "stock_name": "台積電", "in_report": True},
-            {"rank_tradable": 2, "stock_id": "6488", "market": "TPEx", "stock_name": None, "in_report": True}]
+NO_H1_TOP10 = "MIX H1 Top 10｜本期未產生可交易榜單"
+H1_TOP10 = [
+    {"rank_tradable": 1, "stock_id": "2330", "market": "TWSE", "stock_name": "台積電", "in_report": True,
+     "p_up": 0.7215, "exp_ret": 0.0231},
+    {"rank_tradable": 2, "stock_id": "6488", "market": "TPEx", "stock_name": None, "in_report": True,
+     "p_up": None, "exp_ret": -0.0123},
+]
 H1_DISCLOSURE = "開盤前版預測下一交易日收盤方向；命中率不代表交易獲利。"
 
 
@@ -925,28 +1151,217 @@ def _h1_manifest(source: str):
     return lambda manifest: manifest.update({"h1_model_source": source})
 
 
+SELECTED_H1_MODEL_ID = "SURFACE_L_H225_A030_WALL"
+SELECTED_H1_RANKING_POLICY = "SURFACE_L_H225_A030_WALL-p99_485-v1"
+SELECTED_H1_ARTIFACT_NAMES = {
+    "h1_selected_forecast": "h1_selected_surface.parquet",
+    "h1_selected_lineage": "h1_selected_surface_lineage.json",
+}
+
+
+def _make_selected_h1_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, update_refs=None):
+    forecast_bytes = b"PAR1fixturePAR1"
+    forecast_sha = hashlib.sha256(forecast_bytes).hexdigest()
+    model_details = {
+        "model_selection_kind": "selected_surface",
+        "model_id": SELECTED_H1_MODEL_ID,
+        "ranking_policy": SELECTED_H1_RANKING_POLICY,
+        "probability_source": "W_ternary_uncalibrated",
+        "amplitude_kind": "original_A_fixed_LAD",
+        "gate_us_up": None,
+    }
+    ranking_rule = ("依原兩父分數在當日完整可交易股池的百分位，結合固定二維名次校正；"
+                    "同分比較原 A 估幅、市場、股票代號。")
+
+    def payload_update(payload: dict[str, Any]) -> None:
+        _h1_payload("preopen", gate=None)(payload)
+        payload["preopen_meta"].update(
+            model_details, model_label="開盤前 Top10 A（二維名次校正）", ranking_rule=ranking_rule,
+            snapshot_sha256=forecast_sha, us_overnight={"status": "used_as_model_inputs"},
+        )
+        payload["h1_preopen"].update(
+            model_details, ranking_rule=f"在可交易母體內，{ranking_rule}Top10 為前 10 名。",
+            us_overnight_status="used_as_model_inputs",
+            disclosure={
+                "schema": "mix-h1-preopen-disclosure-v1",
+                "lines": [
+                    "排名採固定二維曲面。上漲機率欄顯示三分類父模型未校準的上漲機率。",
+                    "預估漲幅採固定 LAD；以訊號日收盤作報價參照，實際交易結果與此估計有別。",
+                ],
+            },
+        )
+
+    def manifest_update(manifest: dict[str, Any]) -> None:
+        _h1_manifest("preopen")(manifest)
+        manifest["preopen_snapshot"] = {
+            **model_details, "signal_date": C0_ASOF, "target_date": C0_TARGET,
+            "snapshot_sha256": forecast_sha, "us_overnight_status": "used_as_model_inputs",
+        }
+        refs = manifest["artifacts"]
+        run_root = Path(refs["payload"]["path"]).parent
+        forecast = run_root / SELECTED_H1_ARTIFACT_NAMES["h1_selected_forecast"]
+        forecast.write_bytes(forecast_bytes)
+        refs["h1_selected_forecast"] = _record(forecast)
+        refs["h1_selected_lineage"] = _write_json(
+            run_root / SELECTED_H1_ARTIFACT_NAMES["h1_selected_lineage"],
+            {"schema": "mix-h1-selected-surface-output-v1", "model_id": SELECTED_H1_MODEL_ID,
+             "policy_id": SELECTED_H1_RANKING_POLICY},
+        )
+        if update_refs is not None:
+            update_refs(refs)
+
+    return make_c0_fixture(tmp_path, monkeypatch, payload_update=payload_update, manifest_update=manifest_update)
+
+
+def test_selected_h1_current_bundle_verifies_artifacts_and_sends_excel_and_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, files = _make_selected_h1_fixture(tmp_path, monkeypatch)
+    bundle = sender.load_mix_bundle(paths)
+
+    run_root = files["manifest"].parent.resolve()
+    assert {run_root / name for name in SELECTED_H1_ARTIFACT_NAMES.values()} <= {
+        item.path for item in bundle.verified_files
+    }
+    assert [item.path for item in bundle.attachments] == [files["excel"].resolve()]
+    client = RecordingTelegram()
+    assert sender.deliver_mix_bundle(bundle, client, paths.state_path) == (True, 2)
+    assert len(client.messages) == 1
+    assert client.messages[0].splitlines() == [
+        "MIX 次日收盤 Top 10｜目標日 20260824",
+        "上漲機率｜預估漲幅",
+        "1. 2330 台積電｜72.15%｜+2.31%",
+        "2. 6488｜未提供｜-1.23%",
+    ]
+    assert [path for path, _ in client.documents] == [files["excel"].resolve()]
+    key = bundle.summary_key_text
+    assert SELECTED_H1_MODEL_ID in key
+    assert "固定二維名次校正" in key
+    assert "三分類父模型未校準的上漲機率" in key
+    assert "固定 LAD" in key
+    assert "依上漲機率→預估報酬" not in key
+    assert "前一晚美股漲跌未知" not in key
+
+
+@pytest.mark.parametrize("artifact", tuple(SELECTED_H1_ARTIFACT_NAMES))
+def test_selected_h1_requires_both_manifest_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: str
+) -> None:
+    paths, _ = _make_selected_h1_fixture(tmp_path, monkeypatch, update_refs=lambda refs: refs.pop(artifact))
+    with pytest.raises(sender.MixReportIntegrityError):
+        sender.load_mix_bundle(paths)
+
+
+@pytest.mark.parametrize("artifact", tuple(SELECTED_H1_ARTIFACT_NAMES))
+@pytest.mark.parametrize("other_run", [False, True], ids=["wrong-filename", "wrong-run"])
+def test_selected_h1_ref_requires_canonical_file_in_current_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: str, other_run: bool
+) -> None:
+    def update_refs(refs: dict[str, Any]) -> None:
+        original = Path(refs[artifact]["path"])
+        if other_run:
+            wrong = original.parent.with_name("c0_20260821T081500000000Z_1122334455") / original.name
+            wrong.parent.mkdir()
+        else:
+            wrong = original.with_name(f"wrong_{original.name}")
+        wrong.write_bytes(original.read_bytes())
+        refs[artifact] = _record(wrong)
+
+    paths, _ = _make_selected_h1_fixture(tmp_path, monkeypatch, update_refs=update_refs)
+    with pytest.raises(sender.MixReportIntegrityError, match=f"{artifact} 路徑不符 current run ref"):
+        sender.load_mix_bundle(paths)
+
+
+@pytest.mark.parametrize("artifact", tuple(SELECTED_H1_ARTIFACT_NAMES))
+def test_selected_h1_same_size_artifact_change_fails_sha256_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: str
+) -> None:
+    paths, files = _make_selected_h1_fixture(tmp_path, monkeypatch)
+    path = files["manifest"].parent / SELECTED_H1_ARTIFACT_NAMES[artifact]
+    original = path.read_bytes()
+    path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+
+    with pytest.raises(sender.MixReportIntegrityError, match=f"{artifact} 原始 bytes size/SHA-256 不一致"):
+        sender.load_mix_bundle(paths)
+
+
+def test_selected_h1_unknown_artifact_ref_remains_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def add_unknown(refs: dict[str, Any]) -> None:
+        refs["summary_pdf"] = dict(refs["html"])
+
+    paths, _ = _make_selected_h1_fixture(tmp_path, monkeypatch, update_refs=add_unknown)
+    with pytest.raises(sender.MixReportIntegrityError, match="未知 artifact ref：summary_pdf"):
+        sender.load_mix_bundle(paths)
+
+
 def test_report_without_h1_fields_keeps_the_previous_summary_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths, _ = make_c0_fixture(tmp_path, monkeypatch)
     bundle = sender.load_mix_bundle(paths)
     assert hashlib.sha256(bundle.summary_key_text.encode("utf-8")).hexdigest() == PRE_H1_SUMMARY_KEY_SHA256
-    assert "H1：" not in bundle.summary_text
+    assert bundle.summary_text == NO_H1_TOP10
 
 
-def test_preopen_h1_summary_shows_source_top10_and_disclosure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    paths, _ = make_c0_fixture(tmp_path, monkeypatch, payload_update=_h1_payload("preopen"),
+def test_preopen_h1_summary_sends_only_first_ten_sealed_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def payload_update(payload):
+        _h1_payload("preopen")(payload)
+        payload["h1_preopen"]["top10"] = [
+            *H1_TOP10,
+            {"rank_tradable": 3, "stock_id": "1113", "p_up": 0, "exp_ret": -0.0},
+            {"rank_tradable": 4, "stock_id": "1114", "p_up": 1.2, "exp_ret": "0.05"},
+            *({"rank_tradable": rank, "stock_id": str(1110 + rank), "p_up": 1, "exp_ret": 0.1}
+              for rank in range(5, 12)),
+        ]
+
+    paths, _ = make_c0_fixture(tmp_path, monkeypatch, payload_update=payload_update,
                                manifest_update=_h1_manifest("preopen"))
     bundle = sender.load_mix_bundle(paths)
-    for text in (bundle.summary_text, bundle.summary_key_text):
-        assert text.startswith("MIX 台股每日估計（H1 開盤前版＋H5／H20／H60 C0 有限基準）\n")
-        assert "H1：開盤前版（訊號日 20260821 → 目標日 20260824；前一晚美股收漲）" in text
-        assert "H1 可交易 Top10（依上漲機率→預估報酬）：2330 台積電、6488" in text
-        assert "H5／H20／H60：C0 有限基準" in text and H1_DISCLOSURE in text
-    assert hashlib.sha256(bundle.summary_key_text.encode("utf-8")).hexdigest() != PRE_H1_SUMMARY_KEY_SHA256
+    key = bundle.summary_key_text
+    assert key.startswith("MIX 台股每日估計（H1 開盤前版＋H5／H20／H60 C0 有限基準）\n")
+    assert "H1：開盤前版（訊號日 20260821 → 目標日 20260824；前一晚美股收漲）" in key
+    assert "H1 可交易 Top10（依上漲機率→預估報酬）：2330 台積電、6488" in key
+    assert "H5／H20／H60：C0 有限基準" in key and H1_DISCLOSURE in key
+    assert hashlib.sha256(key.encode("utf-8")).hexdigest() != PRE_H1_SUMMARY_KEY_SHA256
     client = RecordingTelegram()
     assert sender.deliver_mix_bundle(bundle, client, paths.state_path) == (True, 2)
-    assert "H1：開盤前版" in client.messages[0]
+    assert len(client.messages) == 1
+    assert client.messages[0].splitlines() == [
+        "MIX 次日收盤 Top 10｜目標日 20260824",
+        "上漲機率｜預估漲幅",
+        "1. 2330 台積電｜72.15%｜+2.31%",
+        "2. 6488｜未提供｜-1.23%",
+        "3. 1113｜0.00%｜0.00%",
+        "4. 1114｜未提供｜未提供",
+        *(f"{rank}. {1110 + rank}｜100.00%｜+10.00%" for rank in range(5, 11)),
+    ]
+
+
+@pytest.mark.parametrize("policy,basis,disclosure", [
+    ("expected_return_desc_v1", "依預估漲幅%由高到低",
+     "舊的上漲機率排序：Top10 命中率 63.5%。預估漲幅%榜未另回測。"),
+    ("probability_return_profit_desc_v1", "依上漲機率→預估漲幅%→每張預估獲利",
+     "舊的機率→漲幅排序（未比獲利）：Top10 命中率 63.5%。本榜未另回測。"),
+])
+def test_preopen_h1_summary_uses_the_sealed_return_ranking_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, basis: str, disclosure: str
+) -> None:
+    def payload_update(payload):
+        _h1_payload("preopen", gate=False, disclosure=disclosure)(payload)
+        payload["h1_preopen"].update(
+            ranking_policy=policy,
+            top10=[dict(H1_TOP10[1], rank_tradable=1, exp_ret=0.03, p_up=0.6, expected_profit_per_lot=6000),
+                   dict(H1_TOP10[0], rank_tradable=2, exp_ret=0.01, p_up=0.6, expected_profit_per_lot=1000)],
+        )
+
+    paths, _ = make_c0_fixture(tmp_path, monkeypatch, payload_update=payload_update,
+                               manifest_update=_h1_manifest("preopen"))
+    bundle = sender.load_mix_bundle(paths)
+    key = bundle.summary_key_text
+    assert f"H1 可交易 Top10（{basis}）：6488、2330 台積電" in key
+    assert "前一晚美股未收漲" in key and "非建議日" not in key
+    assert disclosure in key
+    assert bundle.summary_text.splitlines()[2:] == ["1. 6488｜60.00%｜+3.00%", "2. 2330 台積電｜60.00%｜+1.00%"]
 
 
 def test_preopen_h1_summary_gate_and_disclosure_dates_are_display_formatted(
@@ -957,9 +1372,10 @@ def test_preopen_h1_summary_gate_and_disclosure_dates_are_display_formatted(
     paths, _ = make_c0_fixture(tmp_path, monkeypatch, payload_update=_h1_payload("preopen", gate=False, disclosure=old_disclosure),
                                manifest_update=_h1_manifest("preopen"))
     bundle = sender.load_mix_bundle(paths)
-    assert "H1：開盤前版（訊號日 20260821 → 目標日 20260824；前一晚美股未收漲，非建議日）" in bundle.summary_text
-    assert "保留期（2026 年 1～10 月）方向準確率 59.0%；訊號日 20260821 命中率不代表交易獲利。" in bundle.summary_text
-    assert "2026-01～10" not in bundle.summary_text and "2026-08-21" not in bundle.summary_text
+    key = bundle.summary_key_text
+    assert "H1：開盤前版（訊號日 20260821 → 目標日 20260824；前一晚美股未收漲，非建議日）" in key
+    assert "保留期（2026 年 1～10 月）方向準確率 59.0%；訊號日 20260821 命中率不代表交易獲利。" in key
+    assert "2026-01～10" not in key and "2026-08-21" not in key
 
 
 @pytest.mark.parametrize(("requested", "reason", "line"), [
@@ -976,7 +1392,8 @@ def test_c0_h1_summary_states_the_fallback(
     paths, _ = make_c0_fixture(tmp_path, monkeypatch, payload_update=_h1_payload("c0", requested=requested, reason=reason),
                                manifest_update=_h1_manifest("c0"))
     bundle = sender.load_mix_bundle(paths)
-    assert line in bundle.summary_text and line in bundle.summary_key_text
+    assert line in bundle.summary_key_text
+    assert bundle.summary_text == NO_H1_TOP10
 
 
 @pytest.mark.parametrize("case", ["manifest_differs", "unknown_source", "long_horizon_preopen", "stale_signal"])
@@ -1021,18 +1438,19 @@ def test_older_preopen_snapshot_noted_by_mix_is_delivered_with_one_reuse_line(
     paths, _ = make_c0_fixture(tmp_path, monkeypatch, payload_update=_reused_h1_payload("2026-08-20"),
                                manifest_update=_h1_manifest("preopen"))
     bundle = sender.load_mix_bundle(paths)
-    for text in (bundle.summary_text, bundle.summary_key_text):
-        assert "H1：開盤前版（訊號日 20260820 → 目標日 20260824；前一晚美股收漲）" in text
-        assert text.count(REUSE_LINE) == 1
+    assert "H1：開盤前版（訊號日 20260820 → 目標日 20260824；前一晚美股收漲）" in bundle.summary_key_text
+    assert bundle.summary_key_text.count(REUSE_LINE) == 1
     client = RecordingTelegram()
     assert sender.deliver_mix_bundle(bundle, client, paths.state_path) == (True, 2)
-    assert REUSE_LINE in client.messages[0]
+    assert client.messages[0].splitlines()[0] == "MIX 次日收盤 Top 10｜目標日 20260824｜沿用訊號日 20260820"
 
 
 def test_fresh_preopen_snapshot_has_no_reuse_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     paths, _ = make_c0_fixture(tmp_path, monkeypatch, payload_update=_h1_payload("preopen"),
                                manifest_update=_h1_manifest("preopen"))
-    assert REUSE_LINE not in sender.load_mix_bundle(paths).summary_text
+    bundle = sender.load_mix_bundle(paths)
+    assert REUSE_LINE not in bundle.summary_key_text
+    assert bundle.summary_text.splitlines()[0] == "MIX 次日收盤 Top 10｜目標日 20260824"
 
 
 @pytest.mark.parametrize(("signal", "note", "label"), [

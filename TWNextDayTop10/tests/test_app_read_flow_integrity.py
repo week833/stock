@@ -12,6 +12,7 @@ import pytest
 
 import app
 import daily_contract
+import paths
 import preopen_source
 import reporting
 
@@ -204,6 +205,35 @@ def test_invalid_report_context_cannot_create_output(report_case, monkeypatch, t
     assert not (tmp_path / "output").exists()
 
 
+def test_report_uses_new_formal_root_and_preserves_isolated_paths(report_case, monkeypatch, tmp_path):
+    frame, meta, context = report_case
+    formal_root = tmp_path / "次日Top10"
+    project = tmp_path / "project"
+    monkeypatch.setattr(paths, "DEFAULT_REPORT_ROOT", formal_root)
+    monkeypatch.delenv("TOP10_VISIBLE_REPORT_ROOT", raising=False)
+    monkeypatch.setattr(reporting, "excel_runtime", lambda project: (Path("node.exe"), Path("builder.mjs")))
+
+    def write_fixture_excel(command, **kwargs):
+        Path(command[3]).write_bytes(b"fixture workbook")
+
+    monkeypatch.setattr(reporting.subprocess, "run", write_fixture_excel)
+    moment = datetime.fromisoformat("2026-10-18T12:00:00+08:00")
+    output = reporting.report(project, frame, pd.DataFrame(), meta, {}, moment, report_context=context)
+    reports = formal_root / "完整報告"
+    assert output == reports / "20261019" / "synthetic_flow" / "report.xlsx"
+    visible = reporting.flat_report_path(project, TARGET)
+    assert visible == formal_root / "20261019.xlsx"
+    assert visible.read_bytes() == output.read_bytes()
+    latest = json.loads((reports / "latest.json").read_text(encoding="utf-8"))
+    assert Path(latest["report"]) == output
+    assert Path(latest["manifest"]).parent == output.parent
+
+    isolated = tmp_path / "isolated"
+    assert paths.runtime_paths(project, isolated).reports == isolated / "reports"
+    assert reporting.flat_report_path(project, TARGET, namespace_root=isolated) == (
+        project / "data" / "reports" / "20261019.xlsx")
+
+
 def test_csv_preserves_numbers_escaping_and_one_shared_row_context(report_case, monkeypatch, tmp_path):
     frame, meta, context = report_case
     payload = reporting.prepare_payload(frame, pd.DataFrame(), meta, {},
@@ -212,9 +242,8 @@ def test_csv_preserves_numbers_escaping_and_one_shared_row_context(report_case, 
     row_context_calls = []
 
     def counted(value, *args, **kwargs):
-        if isinstance(value, dict) and set(value) == {"model", "model_source", "preopen_run_id",
-                "preopen_model_sha256", "target_session", "return_unit", "ranking_policy"}:
-            row_context_calls.append(True)
+        if isinstance(value, dict) and {"target_session", "return_unit", "ranking_policy"} <= value.keys():
+            row_context_calls.append(value.copy())
         return serialize(value, *args, **kwargs)
 
     monkeypatch.setattr(reporting.json, "dumps", counted)
@@ -225,10 +254,11 @@ def test_csv_preserves_numbers_escaping_and_one_shared_row_context(report_case, 
     # 每檔只寫一列（前十檔以欄位標示，C0 欄名為「研究展示」）；共同脈絡只寫一列「報告脈絡」，其餘原始資料見 report.json。
     assert [row["資料類型"] for row in rows] == ["全部已分析股票", "全部已分析股票", "模型來源與必要揭露", "報告脈絡"]
     predictions = rows[:2]
-    assert [row["下一交易日收漲機率（小數）"] for row in predictions] == ["0.625", "0.5"]
-    assert [row["下一交易日調整後收盤報酬（小數）"] for row in predictions] == ["-0.0125", "0.002"]
+    assert [row["上漲機率（小數）"] for row in predictions] == ["0.625", "0.5"]
+    assert [row["預估漲幅%（小數）"] for row in predictions] == ["-0.0125", "0.002"]
     assert [row["股票名稱"] for row in predictions] == ["'=合成股票", "未提供"]
     assert [row["研究展示"] for row in predictions] == ["是", "是"] and "Top10" not in rows[0]
     assert {row["原始脈絡資料"] for row in predictions} == {""}
-    assert json.loads(rows[-1]["原始脈絡資料"])["target_session"] == "20261019"
-    assert row_context_calls == [True]
+    shared_context = json.loads(rows[-1]["原始脈絡資料"])
+    assert shared_context["target_session"] == "20261019"
+    assert row_context_calls == [shared_context]

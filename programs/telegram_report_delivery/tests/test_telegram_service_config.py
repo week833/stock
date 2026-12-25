@@ -19,7 +19,7 @@ MIX_TASK_NAME = "MIX Telegram Report 08-00"
 MIX_RUNNER_NAME = "RUN_SEND_MIX_REPORT.cmd"
 MIX_INSTALLER_NAME = "INSTALL_MIX_WEEKDAY_0800_TASK.ps1"
 MIX_PRODUCTION_POINTER = (
-    r"D:\TWStockData\program_data\mix\reports\LATEST_C0_RUN.json"
+    r"D:\TWStockData\report\MIX\LATEST_C0_RUN.json"
 )
 FORBIDDEN_0800_TOKENS = (
     "D-Stock",
