@@ -55,7 +55,10 @@ def load_object(entry, cols, cache_dir, central=None):
     with lease, cache_lifecycle.CacheLease(cache_dir, cache.name):
         with cache_lifecycle.file_lock(cache_dir / "locks" / (cache.name + ".build.lock")):
             if cache.exists():
-                return pd.read_parquet(cache)
+                frame = pd.read_parquet(cache)
+                # The legacy loader stores an empty table under this name when it meets a partition descriptor.
+                if entry.get("record_count") in (None, len(frame)):
+                    return frame
             try:
                 records = iter(market_daily_reader.iter_rows(central, entry))
                 batches = [

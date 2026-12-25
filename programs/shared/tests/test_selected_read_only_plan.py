@@ -1226,8 +1226,11 @@ def validator_fixture(case, monkeypatch, *, legacy=False, reader="stream"):
         "source_manifest": case.manifest(binding), "limitations": []}
     if not legacy:
         payload.update(storage_policy=selected.READ_ONLY_STORAGE_POLICY, read_plan=plan)
+    # The report carries no h63_xs block, so the job pins H63 as an explicit legacy display.
+    monkeypatch.setattr(selected, "_OVERLAY_ROOTS", {"63": case.root.resolve() / "h63"})
     job = {"schema": "single-stock-selected-runtime-binding-v1", "deployment_binding": deployment,
-        "head_sha256": case.head, "snapshot_fingerprint": "c" * 64}
+        "head_sha256": case.head, "snapshot_fingerprint": "c" * 64,
+        selected.OVERLAY_SOURCES_KEY: selected.pin_selected_overlay_sources(h63_source="legacy")}
     if not legacy:
         job["storage_policy"] = selected.READ_ONLY_STORAGE_POLICY
     observed = SimpleNamespace(inferences=0, receipts=0, bindings=0, fail=False, changed=False)

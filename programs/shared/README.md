@@ -20,7 +20,7 @@
 - 開盤前版 H1（ADR-0008，與 C0 並行）：
   - `stock_daily_preopen.py` 是產製端，指令有 train、calibrate、predict、settle、status。它只讀中央不可變 object，寫入 `D:\TWStockData\program_data\stock_daily_preopen`（模型指標、快照、`state\forward.sqlite3`）。
   - 配方：v1 `h1pre_final_nogc_xs` 與 v2 `h1pre_v2_ens` 並存，模組預設仍是 v1；2026-10-22 起正式資料根啟用 v2（研究 `D:\TWStockData\program_data\stock_daily_c0\candidates\h1_improve_20261021\`，使用者核准）。每月例行重訓沿用「目前啟用模型」的配方；換配方必須 `train --recipe <名稱> --force --authorization "<核准內容>"`，缺任一項即拒絕。v2 的校準種子在 `models\seeds\`，使用前驗證 sha256。快照 manifest 與 `models\current.json` 記錄 `recipe`（`name`、`frozen_sha256`），消費端依此選擇揭露文字。回復 v1：`train --recipe h1pre_final_nogc_xs --force --authorization "回復 v1"`（約 40 秒）。
-  - `stock_daily_preopen_data.py` 負責讀中央資料、把 5 年歷史 head 與最新 head 拼接，並判斷美股休市或缺漏。產製端改用 `stock_daily_preopen_data_v2.py`：先核對前者的 SHA-256，再沿用同一份公式，只替換讀檔方式，因此能讀中央依交易日分割的日行情；`stock_daily_preopen_data.py` 是固定雜湊的公式來源，內容不可變更。
+  - `stock_daily_preopen_data.py` 負責讀中央資料、把 5 年歷史 head 與最新 head 拼接，並判斷美股休市或缺漏。產製端改用 `stock_daily_preopen_data_v2.py`：先核對前者的 SHA-256，再沿用同一份公式，只替換讀檔方式，因此能讀中央依交易日分割的日行情，重用快取前也會核對筆數、不符就重建；`stock_daily_preopen_data.py` 是固定雜湊的公式來源，內容不可變更。沒有 `stock_daily_preopen_data_v2.py` 的舊版會把分割後的日行情讀成 0 列而不報錯，所以不可把 `D:\stock` 切回那些版本。
   - `stock_daily_preopen_features.py` 是逐行移植自校正研究的特徵程式，`tests\test_stock_daily_preopen.py` 有一致性測試（需設 `PREOPEN_PARITY=1`）。
   - `stock_daily_preopen_reader.py` 是消費端唯一可用的唯讀 API，不依賴 sklearn；`with_report_ranks()` 在讀出的副本上依上漲機率→預估漲幅→每張預估獲利重排名次並保留原名次，不改快照檔。`stock_daily_preopen_fixture.py` 只供測試。
   - `RUN_PREOPEN_DAILY.cmd` 是每日入口，依序執行 settle、月度 train（未滿 21 個交易日自動跳過）、predict；安排在中央更新之後、08:30 之前執行；前一晚美股若仍缺漏，照常以缺值推論並標示。

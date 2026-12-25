@@ -1239,6 +1239,26 @@ def test_settle_records_an_unreadable_price_file_and_keeps_the_rows(tmp_path, mo
     con.close()
 
 
+def test_partitioned_price_object_ignores_an_empty_cache_left_by_the_old_loader(tmp_path, monkeypatch):
+    """舊讀檔程式遇到依日分割的物件會存下 0 列的快取；v2 核對發布筆數，不符就重建，相符才沿用。"""
+    v2, central, cache = producer.pdata, tmp_path / "central", tmp_path / "cache"
+    body_format, cols = v2.market_daily_reader.BODY_FORMAT, ["stock_id", "date", "close"]
+    raw = json.dumps({"schema": body_format, "days": [{"date": "2026-11-12"}]}).encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    (central / "_objects").mkdir(parents=True)
+    (central / "_objects" / f"{digest}.json").write_bytes(raw)
+    entry = {"route_id": "finmind_price_adj", "path": f"_objects/{digest}.json", "sha256": digest, "size": len(raw),
+             "body_format": body_format, "record_count": 2}
+    rows = [{"stock_id": stock, "date": "2026-11-12", "close": 100.0} for stock in ("2330", "6488")]
+    reads = []
+    monkeypatch.setattr(v2.market_daily_reader, "physical_refs", lambda *args: [])
+    monkeypatch.setattr(v2.market_daily_reader, "iter_rows", lambda *args: reads.append(1) or iter(rows))
+    assert pdata.load_object(entry, cols, cache, central).empty
+    for _ in range(2):
+        assert v2.load_object(entry, cols, cache, central)["stock_id"].tolist() == ["2330", "6488"]
+    assert len(reads) == 1
+
+
 def test_resettle_keeps_rows_older_than_the_calendar_window(tmp_path):
     """日曆只保留最近 253 個交易日：--resettle 遇到訊號日早於窗口的列無法重新核對，已結算的報酬維持原狀（不誤判成
     非交易日而清空）；窗口內的列照舊重算，窗口內的非交易日照舊清空。"""
