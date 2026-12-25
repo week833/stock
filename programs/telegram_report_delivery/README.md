@@ -149,10 +149,10 @@ ensure/refresh 或其他分析流程。手動執行未指定參數時採 4 小�
 Telegram 輸入不會成為系統命令。
 
 ```text
-2330            C0 H63 收盤估計（/stock、/h63 同義）
-台積電          C0 H63 收盤估計
-/h1 2330        C0 H1 收盤估計（明日、開盤、/open、/tomorrow 為相容指令）
-/open 台積電    C0 H1 收盤估計
+2330            H63 三個月相對強弱（/stock、/h63 同義）
+台積電          H63 三個月相對強弱
+/h1 2330        H1 收盤估計（明日、開盤、/open、/tomorrow 為相容指令）
+/open 台積電    H1 收盤估計
 全部 2330       H63 與 H1 兩份報告（/all、/both 同義）
 /all 台積電     H63 與 H1 兩份報告
 /status         查詢佇列

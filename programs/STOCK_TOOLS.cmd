@@ -24,8 +24,8 @@ echo( N. 新版次日Top10研究分析
 echo(
 echo( [正式執行]
 echo( 1. MIX ALL 每日正式分析（Excel/PDF及三竹再製同步）
-echo( 2. D-Stock 單股 C0 H63 收盤估計（訊號收盤至第63個交易日收盤）
-echo( 3. D-Stock 單股 C0 H1 收盤估計（訊號收盤至下一個交易日收盤）
+echo( 2. D-Stock 單股 H63 三個月相對強弱（訊號收盤至第63個交易日收盤）
+echo( 3. D-Stock 單股 H1 收盤估計（訊號收盤至下一個交易日收盤；預設開盤前版）
 echo( A. Central 中央市場資料手動更新（Central owner；僅手動，會連網寫入）
 echo( S. 獨立 Workflow Scheduler（Central→MIX→三竹編排）
 echo(
@@ -36,7 +36,7 @@ echo( T3. 手動傳送 MIX 正式報告（與08:00同一入口）
 echo( T4. 檢查 MIX 星期一至五 08:00 排程定義（唯讀）
 echo(
 echo( [唯讀驗證]
-echo( 6. 驗證 Central 共用資料 receipt（唯讀）
+echo( 6. 跨系統唯讀驗收（含 Central 目前資料；不寫檔）
 echo( 7. 驗證共用資料路徑
 echo( 8. 驗證固定程式路徑
 echo( V1. 驗證 Central 目前正式資料（唯讀）
@@ -62,7 +62,7 @@ if /I "%OPTION%"=="1" goto :select_mix_daily
 if /I "%OPTION%"=="2" goto :select_single_3m
 if /I "%OPTION%"=="3" goto :select_single_tomorrow
 if /I "%OPTION%"=="S" goto :select_scheduler
-if /I "%OPTION%"=="6" goto :select_shared_receipt
+if /I "%OPTION%"=="6" goto :select_acceptance
 if /I "%OPTION%"=="7" goto :select_runtime_paths
 if /I "%OPTION%"=="8" goto :select_stable_paths
 if /I "%OPTION%"=="9" goto :select_all_tests
@@ -110,11 +110,14 @@ set "TARGET_DISPLAY=%TARGET%"
 set "TARGET_KIND=cmd"
 goto :run_selected
 
-:select_shared_receipt
-set "TARGET=%PROGRAMS_ROOT%shared_data_management\VERIFY_SHARED_DATA_RECEIPT.cmd"
-set "TARGET_CWD=%PROGRAMS_ROOT%shared_data_management"
-set "TARGET_DISPLAY=%TARGET%"
+:select_acceptance
+set "TARGET=%PROGRAMS_ROOT%cross_system_validation\RUN_ACCEPTANCE_CHECKS.cmd"
+set "TARGET_CWD=%PROGRAMS_ROOT%cross_system_validation"
+set "TARGET_ARGS=--structure-only"
+set "TARGET_DISPLAY=%TARGET% --structure-only"
 set "TARGET_KIND=cmd"
+rem The menu pauses after every entry; keep the acceptance launcher from pausing twice.
+set "STOCK_ACCEPTANCE_NO_PAUSE=1"
 goto :run_selected
 
 :select_runtime_paths
@@ -267,8 +270,8 @@ echo(             固定入口、pointer 與報告路徑（唯讀）
 echo(===============================================================
 echo(
 echo( [固定一鍵入口]
-call :print_path "D-Stock 單股 C0 H63 收盤估計" "%PROGRAMS_ROOT%single_stock_analysis\tools\RUN_SINGLE_STOCK_3M_ANALYSIS.cmd"
-call :print_path "D-Stock 單股 C0 H1 收盤估計" "%PROGRAMS_ROOT%single_stock_analysis\tools\RUN_SINGLE_STOCK_TOMORROW_OPEN.cmd"
+call :print_path "D-Stock 單股 H63 三個月相對強弱" "%PROGRAMS_ROOT%single_stock_analysis\tools\RUN_SINGLE_STOCK_3M_ANALYSIS.cmd"
+call :print_path "D-Stock 單股 H1 收盤估計" "%PROGRAMS_ROOT%single_stock_analysis\tools\RUN_SINGLE_STOCK_TOMORROW_OPEN.cmd"
 call :print_path "Central owner 手動更新（正式流程不自動呼叫）" "%CENTRAL_ROOT%\一鍵更新.cmd"
 call :print_path "MIX ALL 每日正式分析" "%MIX_ROOT%\02_MIX_ALL正式報告.cmd"
 call :print_path "獨立 Workflow Scheduler" "%SCHEDULER_ROOT%\RUN_WORKFLOW_SCHEDULER.cmd"
@@ -280,11 +283,12 @@ call :print_path "MIX 正式報告傳送" "%PROGRAMS_ROOT%telegram_report_delive
 call :print_path "MIX 08:00 排程唯讀檢查" "%PROGRAMS_ROOT%telegram_report_delivery\SHOW_MIX_WEEKDAY_0800_TASK.cmd"
 echo(
 echo( [正式 pointer／manifest 與報告根目錄]
-call :print_path "Central latest manifest" "D:\TWStockData\services\market_update\receipts\latest_manifest.json"
-call :print_path "D-Stock 個股 manifest" "D:\TWStockData\program_data\dstock_single\reports\latest_report_manifest.json"
+call :print_path "Central 目前發布指標" "D:\TWStockData\shared_market_data\_metadata\stock_data_current.json"
+call :print_path "開盤前版 H1 快照指標" "D:\TWStockData\program_data\stock_daily_preopen\predictions\latest.json"
+call :print_path "H63 U7 快照指標" "D:\TWStockData\program_data\stock_h63_xs\predictions\latest.json"
 call :print_path "MIX C0 report pointer" "D:\TWStockData\program_data\mix\reports\LATEST_C0_RUN.json"
 call :print_path "Telegram Bot heartbeat" "D:\TWStockData\services\telegram\data\stock_command_bot.heartbeat.json"
-call :print_path "D-Stock 個股報告根目錄" "D:\TWStockData\program_data\dstock_single\reports"
+call :print_path "D-Stock 個股報告目錄（按需產生，沒有最新指標）" "D:\TWStockData\program_data\dstock_single\reports\c0"
 call :print_path "Telegram 個股工作輸出" "D:\TWStockData\program_data\dstock_single\telegram_jobs"
 call :print_path "MIX 輸出根目錄" "D:\TWStockData\program_data\mix\outputs"
 call :print_path "MIX PDF 報告根目錄" "D:\TWStockData\program_data\mix\reports\pdf"

@@ -1,6 +1,20 @@
 # D-stock AI 工作系統 Handoff
 
-## 2026-09-19 個股分析正式 PIT 資格修復（目前狀態）
+## 目前狀態的入口（2026-12-25 更新）
+
+下列文件描述目前程式的行為；本檔其餘章節是當時的交接紀錄，其中的個股三個月／次日開盤模型、
+`latest_report_manifest.json` 與中央 receipt 流程都已退役。
+
+- 現行入口與資料夾：`PROGRAM_FILES.md`、`programs\README.md`。
+- 單股 H1／H63 報告：`programs\single_stock_analysis\README.md`。
+- 開盤前版 H1：[ADR-0008](decisions/ADR-0008-stock-daily-preopen-parallel-model.md)、`programs\shared\README.md`；
+  2026-11-01 裁示（舊資料只註記、不阻擋執行與發布）與 v5 的待辦見
+  [20261102 開盤前版交接](CLAUDE_TO_CODEX_20261102_PREOPEN_STITCH_V5_FINDINGS_HANDOFF.md)。
+- H63 U7：[ADR-0009](decisions/ADR-0009-h63-u7-cross-sectional-parallel-model.md)；部署紀錄與待辦見
+  [20261102 H63 交接](CLAUDE_TO_CODEX_20261102_H63_U7_SWITCH_HANDOFF.md)。
+- 跨系統驗收：`programs\cross_system_validation\README.md`。
+
+## 2026-09-19 個股分析正式 PIT 資格修復（當時狀態）
 
 - **Fact｜原本的阻塞**：個股分析自改讀共同資料區後，正式三個月與次日開盤都在
   `require_formal_single_stock_input_quality` 失敗（`formal_*_pit_qualification_incomplete`），
@@ -52,7 +66,7 @@
   「published、同版本、已到期」的正式證據並觸發 `apply_tomorrow_history_calibration`；三個月的第一批 12-22 到期。
 - **Not verified**：Telegram 傳送未執行；其他股票（僅另以唯讀模擬檢查 2317、0050 的閘門）未做完整正式執行。
 
-## 2026-08-30 舊內容整理現況（目前狀態）
+## 2026-08-30 舊內容整理現況（當時狀態）
 
 - **Fact｜退役程式**：D-stock 的 `programs\full_market_analysis` 與 `programs\daily_analysis_scheduler` 已退役且不在現行目錄；`programs\shared\UPDATE_GLOBAL_MARKETS.cmd` 也已移出現行路徑，沒有現行 caller。
 - **Fact｜歷史隔離區名稱**：`D:\stock\_DELETE_OLD_CONTENT_20260830` 是本輪曾使用的歷史隔離區名稱；2026-08-30 live observation 已確認該路徑不存在。此前三次由 agent 嘗試永久刪除均在 PowerShell 啟動前收到 executor policy `CreateProcess rejected: blocked by policy`；這是歷史執行紀錄，不可宣稱本代理的刪除動作成功。
@@ -60,7 +74,7 @@
 - **Fact｜歷史日誌 live absence**：2026-08-30 live observation 已確認 `D:\stock\logs\daily_analysis_scheduler` 不存在；該舊 D-stock scheduler 日誌不再是 live source 或現行 scheduler。
 - **Fact｜User PATH**：2026-08-30 live observation 確認舊的 `D:\stock\programs\full_market_analysis` segment 已移除 1 筆（35→34），target count 為 0；Machine PATH 未變更，其餘 segment 順序與文字保留。
 - **Fact｜仍在使用的 runtime**：根 `D:\stock\.venv` 與 `programs\environment_setup` 因 Running 的 `DStockTelegramCommandBot` 直接依賴而保留；single-stock canonical runtime 是 `D:\stock\GitHub\.venv`。`programs\shared` 的 refresh 維持 `central_owner_only`／fail-closed。
-  - 2026-10-12 註記：現行 runtime 為 D:\stock\.venv；INSTALL_SINGLE_STOCK_3M_DEPS.cmd 已移至 single_stock_analysis\tools\_retired\
+  - 2026-10-12 註記：現行 runtime 為 D:\stock\.venv；INSTALL_SINGLE_STOCK_3M_DEPS.cmd 已退役（當時移至 single_stock_analysis\tools\_retired\；2026-10-27 納入 Git 時未包含該資料夾，2026-10-30 本機也確認已不存在）
 - **Fact｜runtime verifier FAIL（2026-08-30）**：`D:\stock\programs\VERIFY_RUNTIME_DATA_PATHS.cmd` 退出碼 1；`D:\TWStockData\program_data\dstock_daily\state\runtime_path_health_latest.json` 為 `status=fail`、`exit_code=1`、2 errors、0 warnings。錯誤為 `source_directory_missing`（`D:\TWStockData\program_data\dstock_daily\industry_operational`）與 `mix_data_source_not_relative`（`mix_config_investor_sector_v1_4.json:data_sources.history_cache`）。本次舊內容清理不修復 Central／MIX，該 FAIL 維持未決。
 
 > 這是可持續更新的目前交接文件，不建立日期化副本。大型 JSON、log 與報告只引用路徑，

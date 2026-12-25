@@ -47,9 +47,9 @@ FORBIDDEN_SOURCE_COMPONENTS = frozenset(
 # legacy file there is not evidence about the data consumers actually read.
 PUBLICATION_POINTER = Path("_metadata") / "stock_data_current.json"
 PUBLICATION_SCHEMA = "stock-data-publication-v1"
-# shared/stock_data_paths.py reads v1 and v2 heads alike (entry-level
-# path/sha256/size are identical), so this gate must not turn red the day the
-# updater starts writing v2.
+# The single-stock readers (stock_data_sources.py, stock_query_projection.py)
+# read v1 and v2 heads alike (entry-level path/sha256/size are identical), so
+# this gate must not turn red the day the updater starts writing v2.
 PUBLICATION_SCHEMAS = frozenset({PUBLICATION_SCHEMA, "stock-data-publication-v2"})
 PUBLICATION_OBJECT_DIRECTORY = "_objects"
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
