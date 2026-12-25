@@ -20,7 +20,7 @@ D:\stock\programs\STOCK_TOOLS.cmd
 | `2` | `single_stock_analysis\tools\RUN_SINGLE_STOCK_3M_ANALYSIS.cmd` | D-stock 單股 H63 三個月相對強弱（U7，ADR-0009） |
 | `3` | `single_stock_analysis\tools\RUN_SINGLE_STOCK_TOMORROW_OPEN.cmd` | D-stock 單股 H1 收盤估計（預設開盤前版，C0 備援） |
 | `A` | `D:\TWStockData\services\market_update\一鍵更新.cmd` | Central owner 手動更新，會連網寫入 |
-| `S` | `D:\TWStockData\services\workflow_scheduler\RUN_WORKFLOW_SCHEDULER.cmd` | Central→MIX→三竹工作流 |
+| `S` | `D:\TWStockData\services\workflow_scheduler\RUN_WORKFLOW_SCHEDULER.cmd` | 舊版 v1 工作流（Central→MIX→三竹）；現行每日流程是 Windows 工作排程，定義在 `shared\preopen_schedule` 與 `shared\h63_xs_schedule` |
 | `T1`／`T2` | `telegram_report_delivery\RUN_COMMAND_BOT.cmd`／`CHECK_COMMAND_BOT_STATUS.cmd` | Bot 啟動／狀態 |
 | `T3`／`T4` | `telegram_report_delivery\RUN_SEND_MIX_REPORT.cmd`／`SHOW_MIX_WEEKDAY_0800_TASK.cmd` | MIX 傳送／排程唯讀檢查 |
 | `6` | `cross_system_validation\RUN_ACCEPTANCE_CHECKS.cmd --structure-only` | 跨系統唯讀驗收（Central 目前資料、MIX、單股、Telegram、排程），不寫檔 |
@@ -42,7 +42,7 @@ owner 的入口，D-stock 不複製它們。`N` 的目標位於 `programs` 之�
 | `single_stock_analysis` | 個股 H1 收盤估計與 H63 三個月相對強弱報告、測試 | `1_執行個股分析與產生報告.cmd`、`tools\RUN_*.cmd` |
 | `telegram_report_delivery` | Telegram 個股 Bot、MIX 報告傳送、服務與排程定義 | `RUN_COMMAND_BOT.cmd`、`RUN_SEND_MIX_REPORT.cmd` |
 | `shared` | 共用路徑、中央資料讀取、來源介面、環境偵測，以及 C0 共用模型、開盤前版 H1 模型（ADR-0008）與 H63 U7 模型（ADR-0009） | `CHECK_ENV.cmd`、`find_python.cmd`、`RUN_PREOPEN_DAILY.cmd`、`RUN_H63_XS_DAILY.cmd` |
-| `shared_data_management` | owner seal 與共用資料完整性驗證；舊版 v1 receipt 驗證 | `VERIFY_SHARED_REFERENCE_DATA.ps1` |
+| `shared_data_management` | 共用資料路徑驗證；歷史基準與舊版 v1 receipt 的稽核工具 | `VERIFY_SHARED_REFERENCE_DATA.ps1` |
 | `environment_setup` | Python 與 Windows 環境；外部 GitHub 研究來源分類說明（不下載） | `STOCK_SETUP_MANAGER.cmd` |
 | `cross_system_validation` | 跨系統唯讀 acceptance source／contract checks | `RUN_ACCEPTANCE_CHECKS.cmd` |
 | `maintenance` | 清理計畫、schema 與受控維護工具 | `PLAN_CLEANUP.ps1`、`APPLY_CLEANUP.ps1` |
@@ -60,10 +60,12 @@ owner 的入口，D-stock 不複製它們。`N` 的目標位於 `programs` 之�
 
 - 正式共用行情唯一位於 `D:\TWStockData\shared_market_data`；設定登錄表是
   `D:\stock\config\shared_data_paths.json`。
-- 個股報告、快取與狀態位於 `D:\TWStockData\program_data\dstock_single`；MIX
-  報告與模型位於 `D:\MIX All`／其中央 program-data。
-- 次日 Top10 產物位於 `D:\TWStockData\program_data\tw_nextday_top10`；開盤前版 H1
-  的模型指標、快照與前瞻帳冊位於 `D:\TWStockData\program_data\stock_daily_preopen`；
+- 報告集中在 `D:\TWStockData\report`：個股在 `個股分析\c0`，Telegram 個股查詢在
+  `Telegram個股`，次日 Top10 在 `次日Top10`，MIX 在 `MIX`。個股的快取與狀態位於
+  `D:\TWStockData\program_data\dstock_single`；MIX 程式與模型位於 `D:\MIX All`／其中央
+  program-data。
+- 開盤前版 H1 的模型指標、快照與前瞻帳冊位於
+  `D:\TWStockData\program_data\stock_daily_preopen`；
   H63 U7 的模型指標、快照與前瞻紀錄位於 `D:\TWStockData\program_data\stock_h63_xs`。
 - `environment_setup` 管理 `D:\stock\.venv` 與 Windows 使用者環境變數，不 clone 或
   更新 `D:\stock\GitHub\repos`。根 `.venv` 仍由執行中的 Telegram 服務直接使用，
@@ -77,8 +79,10 @@ owner 的入口，D-stock 不複製它們。`N` 的目標位於 `programs` 之�
 
 `D:\stock\programs\full_market_analysis` 與
 `D:\stock\programs\daily_analysis_scheduler` 均已退役且不存在，不能再作為入口。
-全市場改由 `D:\MIX All` 負責，現行工作流改由
-`D:\TWStockData\services\workflow_scheduler` 負責。舊的
+全市場改由 `D:\MIX All` 負責，現行每日流程由 Windows 工作排程器執行，定義在
+`programs\shared\preopen_schedule\PREOPEN_SCHEDULE_DEFINITION.json` 與
+`programs\shared\h63_xs_schedule\H63_XS_SCHEDULE_DEFINITION.json`；
+`D:\TWStockData\services\workflow_scheduler` 是舊版 v1 工作流。舊的
 `programs\shared\UPDATE_GLOBAL_MARKETS.cmd` 已移出現行路徑，也不能重新加入選單或
 固定路徑清單。
 

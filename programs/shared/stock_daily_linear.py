@@ -154,11 +154,12 @@ def build_panel(panel: pd.DataFrame, market_sessions: Mapping[str, Sequence[str]
                  "market_calendar_must_be_unique_increasing_" + market)
         _require(asof_day in axis, "asof_not_declared_market_session_" + market)
         axes[market] = axis
+    history_axes = {market: axis[axis <= asof_day] for market, axis in axes.items()}
     feature_frames, label_frames = [], []
     for (stock_id, market), group in frame.groupby(["stock_id", "market"], sort=True):
         axis = axes[market]
         _require(group["session_date"].isin(axis).all(), "price_outside_declared_market_calendar")
-        history_axis = axis[axis <= asof_day]
+        history_axis = history_axes[market]
         close = group.set_index("session_date")["adjusted_close"].reindex(history_axis)
         features = pd.DataFrame(index=history_axis)
         for n in (5, 20, 60, 126, 252):
@@ -620,16 +621,8 @@ def predict_baseline(model: dict, prepared: dict) -> pd.DataFrame:
              "model_policy_binding_mismatch")
     # Each prediction retains its actual feature day, including stale inputs.
     # Forward recording excludes in-sample and explicitly lagged display rows.
-    current = prepared["features"].loc[prepared["features"]["session_date"] == incoming["asof"]]
-    labels = prepared["labels"]
-    asof_labels = labels["session_date"] == incoming["asof"]
-    label_positions = {}
-    for position, key in zip(np.flatnonzero(asof_labels.to_numpy()),
-            labels.loc[asof_labels, _KEYS + ["horizon"]].itertuples(index=False, name=None)):
-        # Equality lookup never matches a missing key; retain that behaviour.
-        if not any(pd.isna(value) for value in key):
-            label_positions.setdefault(key, int(position))
     features = prepared["features"]
+    current = features.loc[features["session_date"] == incoming["asof"]]
     priced = features.loc[features["priced_observations"] > 0]
     if len(priced):
         firsts = priced.loc[priced.groupby(["stock_id", "market"])["priced_observations"].transform("max")
@@ -637,6 +630,18 @@ def predict_baseline(model: dict, prepared: dict) -> pd.DataFrame:
         last_price = firsts.groupby(["stock_id", "market"])["session_date"].min().to_dict()
     else:
         last_price = {}
+    # The normal row uses asof; a lagged row can only use its last priced date.
+    # Index those dates once instead of scanning the full label table per horizon.
+    labels = prepared["labels"]
+    asof = incoming["asof"]
+    lagged_days = {day for day in last_price.values() if day is not None and day < asof}
+    label_dates = labels["session_date"]
+    label_rows = label_dates.isin({asof, *lagged_days}) if lagged_days else label_dates == asof
+    label_positions = {}
+    for position, key in zip(np.flatnonzero(label_rows.to_numpy()),
+            labels.loc[label_rows, _KEYS + ["horizon"]].itertuples(index=False, name=None)):
+        if not any(pd.isna(value) for value in key):
+            label_positions.setdefault(key, int(position))
     quality = {(str(item["stock_id"]), str(item["market"])): item
         for item in incoming["source_evidence"].get("stock_data_quality_assessments", [])}
     feature_names = {"return_5": "5日報酬", "return_20": "20日報酬", "return_60": "60日報酬",
@@ -660,14 +665,8 @@ def predict_baseline(model: dict, prepared: dict) -> pd.DataFrame:
         in_sample = (feature_date or incoming["asof"]) < metadata["asof"]
         raw_x, imputed_features = None, None
         for h in incoming["horizons"]:
-            position = label_positions.get(tuple(row[key] for key in _KEYS) + (h,))
-            if position is None and feature_date is not None:
-                matching = labels.loc[(labels["stock_id"] == row["stock_id"]) &
-                                      (labels["market"] == row["market"]) &
-                                      (labels["session_date"] == feature_date) & (labels["horizon"] == h)]
-                label = matching.iloc[0]
-            else:
-                label = labels.iloc[position] if position is not None else labels.iloc[:0].iloc[0]
+            position = label_positions.get(tuple(row[key] for key in _KEYS) + (h,), len(labels))
+            label = labels.iloc[position]
             head = model["models_by_horizon"].get(str(h))
             result = {key: row[key] for key in _KEYS}
             result.update(horizon=h, horizon_sessions=h, target_session_date=label["label_end"],
@@ -806,9 +805,26 @@ def load_artifact(path: str | Path, expected_policy_binding: Mapping[str, Any] |
     selected = Path(path)
     payload = selected.read_bytes()
     sidecar = json.loads(selected.with_name(selected.name + ".metadata.json").read_text(encoding="utf-8"))
-    _require(sidecar.get("artifact_sha256") == hashlib.sha256(payload).hexdigest() and
-             sidecar.get("artifact_byte_size") == len(payload), "model_artifact_hash_mismatch")
-    model = json.loads(payload)
+    _check_artifact_fingerprint(sidecar, hashlib.sha256(payload).hexdigest(), len(payload))
+    return _validate_artifact_fields(json.loads(payload), sidecar, expected_policy_binding, labels)
+
+
+def _check_artifact_fingerprint(sidecar, sha256, size):
+    _require(sidecar.get("artifact_sha256") == sha256 and sidecar.get("artifact_byte_size") == size,
+             "model_artifact_hash_mismatch")
+
+
+def validate_loaded_artifact(model, sidecar, *, artifact_sha256, artifact_size,
+                             expected_policy_binding=None, labels=None, sidecar_has_bom=False):
+    """Apply the core checks to the verified artifact and sidecar from the same read."""
+    if sidecar_has_bom:
+        # Keep the linear loader's existing UTF-8 sidecar codec contract.
+        raise json.JSONDecodeError("Unexpected UTF-8 BOM (decode using utf-8-sig)", "\ufeff", 0)
+    _check_artifact_fingerprint(sidecar, artifact_sha256, artifact_size)
+    return _validate_artifact_fields(model, sidecar, expected_policy_binding, labels)
+
+
+def _validate_artifact_fields(model, sidecar, expected_policy_binding, labels):
     _require(model.get("schema") == sidecar.get("schema") == MODEL_SCHEMA, "model_schema_mismatch")
     _require(model["metadata"]["feature_order"] == sidecar["feature_order"] == list(FEATURE_ORDER) and
              model["metadata"]["feature_schema"] == sidecar["feature_schema"] == FEATURE_SCHEMA,

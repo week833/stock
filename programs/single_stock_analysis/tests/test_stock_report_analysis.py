@@ -1,18 +1,24 @@
 """Focused regression cases; fixtures and results stay in memory."""
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 import re
 import sys
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pandas as pd
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from stock_report_analysis import build_report_context, build_report_insights, normalize_news_title
+import report_comparison_bridge as comparison_bridge
+from stock_report_analysis import (
+    build_report_context, build_report_insights as _build_report_insights, normalize_news_title,
+    report_availability_cutoff, report_publication_evidence,
+)
 
 
 STOCK = {"stock_id": "2376", "market": "TWSE", "stock_name": "技嘉", "industry": "電腦及週邊設備業"}
@@ -33,6 +39,12 @@ def metric(identity, value, **extra):
 
 def payload(metrics=(), **extra):
     return {"stock": dict(STOCK), "asof": ASOF, "report_comparison": {"metrics": list(metrics)}, **extra}
+
+
+def build_report_insights(report_payload):
+    from stock_candidate_report import select_report_technical_features
+
+    return _build_report_insights(report_payload, select_report_technical_features=select_report_technical_features)
 
 
 class ReportContextTests(unittest.TestCase):
@@ -125,6 +137,30 @@ class ReportContextTests(unittest.TestCase):
                 {"stock_id": "2376", "date": "20261021", "close": 349, "available_at": "2026-10-22T15:00:00+08:00"}]
         result = context(rows)["sources"][0]
         self.assertEqual(result["excluded_counts"]["future"], 2)
+        self.assertEqual(result["series"][0]["latest"]["value"], 349)
+
+    def test_report_cutoff_checks_all_publication_aliases_without_promoting_creation_time(self):
+        cutoff = report_availability_cutoff("2026-10-22T06:00:00Z")
+        for name in ("available_at", "available_time", "available_at_utc", "source_publication_time", "published_at",
+                     "published_at_utc", "announcement_time", "source_close_at", "create_time"):
+            with self.subTest(name=name):
+                self.assertTrue(report_publication_evidence({name: "2026-10-22T06:00:01Z"}, cutoff)[0])
+                self.assertFalse(report_publication_evidence({name: "2026-10-22T14:00:00+08:00"}, cutoff)[0])
+        self.assertEqual(report_publication_evidence({"create_time": "2026-10-22T05:00:00Z"}, cutoff), (False, ()))
+        self.assertEqual(report_publication_evidence({"available_at_utc": "2026-10-22T06:00:00"}, cutoff), (False, (cutoff,)))
+        self.assertEqual(report_publication_evidence({"available_time": "2026-10-22 14:00:01"}, cutoff), (True, ()))
+        self.assertTrue(report_publication_evidence({"available_at": "invalid", "published_at": "2026-10-23"}, cutoff)[0])
+        eod = report_availability_cutoff(ASOF)
+        self.assertFalse(report_publication_evidence({"source_close_at": "2026-10-22T15:59:59.999999Z"}, eod)[0])
+        self.assertTrue(report_publication_evidence({"source_close_at": "2026-10-22T16:00:00Z"}, eod)[0])
+
+        route = "finmind_price_adj"
+        rows = [{"stock_id": "2376", "date": ASOF, "close": 999, "available_at": "2026-10-22T05:00:00Z",
+                 "published_at_utc": "2026-10-22T06:00:01Z"},
+                {"stock_id": "2376", "date": "20261021", "close": 349, "announcement_time": "2026-10-22T14:00:00+08:00"}]
+        result = build_report_context({route: pd.DataFrame(rows)}, [manifest(route)],
+                                      stock=STOCK, asof="2026-10-22T06:00:00Z")["sources"][0]
+        self.assertEqual(result["excluded_counts"]["future"], 1)
         self.assertEqual(result["series"][0]["latest"]["value"], 349)
 
     def test_missing_null_and_numeric_zero_are_different(self):
@@ -630,6 +666,55 @@ class ReportInsightTests(unittest.TestCase):
         self.assertFalse(result["technical"])
         self.assertIn("價量特徵的單位", "".join(result["data_notes"]))
 
+    def test_report_table_and_insights_share_stock_date_and_conflict_selection(self):
+        import stock_candidate_report as report
+
+        features = [
+            {"name": "return_5", "value": -.02, "unit": "比例", "asof": ASOF},
+            {"name": "return_5", "value": -.02, "unit": "比例", "date": "2026-10-22"},
+            {"name": "return_5", "value": .8, "unit": "比例", "data_date": "20261021"},
+            {"name": "return_5", "value": .8, "unit": "比例", "stock_id": "9999"},
+            {"name": "return_20", "value": -10, "unit": "%"},
+            {"name": "return_60", "value": .2, "unit": "比例"},
+            {"name": "return_60", "value": -.2, "unit": "比例"},
+            {"name": "return_60", "value": .2, "unit": "比例"},
+            {"name": "volume_ratio_20", "value": .8, "unit": "times"},
+            {"name": "volume_ratio_20", "value": 9, "unit": "倍", "signal_date": "20261023"},
+            {"name": "volatility_20", "value": 6, "unit": "unknown"},
+            {"name": "volatility_60", "value": 8, "unit": "比例", "date": "invalid"},
+        ]
+        original = payload(feature_values=features, report_context={
+            "schema": "single-stock-report-context-v1", "stock_id": "2376", "asof": ASOF, "sources": [], "statuses": []})
+        before = copy.deepcopy(original)
+        selected = report.select_report_technical_features(original)
+        self.assertEqual(selected, {"return_5": (-.02, "比例"), "return_20": (-10, "%"),
+                                    "volume_ratio_20": (.8, "times"), "volatility_20": (6, "unknown")})
+        with patch.object(report, "select_report_technical_features", wraps=report.select_report_technical_features) as selector:
+            rows, _ = report._technical_summary(original, report._price_view(original))
+            result = report._report_insights(original)
+        self.assertEqual(selector.call_count, 2)
+        table = dict(rows)
+        self.assertEqual(float(table["近 5 日報酬"].rstrip("%")), -2)
+        self.assertEqual(float(table["近 20 日報酬"].rstrip("%")), -10)
+        self.assertNotIn("近 60 日報酬", table)
+        self.assertEqual(float(table["20 日量比"].split()[0]), .8)
+        self.assertIn("短中期均回落", "".join(result["summary"]))
+        body = "".join(result["technical"])
+        self.assertIn("5日報酬-2.00%", body)
+        self.assertIn("20日-10.00%", body)
+        self.assertNotIn("60日", body)
+        self.assertNotIn("短期反彈", body)
+        self.assertEqual(original, before)
+
+    def test_tdcc_statistics_are_not_ranked_as_bucket_movements(self):
+        items = [metric("tdcc_16", 8, delta=50, unit="%", 項目="差異數調整", holding_bucket=False),
+                 metric("tdcc_17", 100, delta=90, unit="%", 項目="合計", holding_bucket=False),
+                 metric("tdcc_3", 10, delta=2, unit="%", 項目="集保持股分級 3", holding_bucket=True)]
+        body = "".join(build_report_insights(payload(items))["flows"])
+        self.assertIn("集保持股分級 3變動+2.00個百分點", body)
+        self.assertNotIn("差異數", body)
+        self.assertNotIn("合計", body)
+
     def test_zero_is_not_missing_and_status_notes_are_consolidated(self):
         ctx = build_report_context({route: pd.DataFrame([{"stock_id": "2376", "date": ASOF, "value": 0}]) for route in ("a", "b")},
             [manifest("a"), manifest("b")], stock=STOCK, asof=ASOF)
@@ -645,6 +730,68 @@ class ReportInsightTests(unittest.TestCase):
         result = build_report_insights(payload([metric("revenue_monthly", 1, yoy=99, 資料期間="202611")], report_context=ctx))
         self.assertFalse(result["fundamentals"])
         self.assertIn("資料日與本報告不一致", "".join(result["data_notes"]))
+
+
+class ComparisonBridgeTests(unittest.TestCase):
+    def test_fresh_attachments_do_not_reuse_embedded_or_previous_work_results(self):
+        original = payload(snapshot_binding={"head_sha256": "a" * 64})
+        second = copy.deepcopy(original)
+        with patch.object(comparison_bridge, "_cache_environment", return_value=None), \
+                patch.object(comparison_bridge, "_comparison_temp_root", return_value=None), \
+                patch.object(comparison_bridge, "_engine") as engine:
+            engine.return_value = SimpleNamespace(build_comparisons=Mock(
+                side_effect=[{"2376": {"metrics": [{"value": 1}]}}, {"2376": {"metrics": [{"value": 2}]}}]))
+            first = comparison_bridge.attach_report_comparison(original)
+            second["report_comparison"] = first
+            next_block = comparison_bridge.attach_report_comparison(second)
+        self.assertNotEqual(first, next_block)
+        calls = engine.return_value.build_comparisons.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].args, (["2376"], "2026-10-22"))
+        self.assertEqual(calls[0].kwargs["single_stock_cutoff"], report_availability_cutoff(ASOF))
+        self.assertIs(calls[0].kwargs["single_stock_clock"], report_publication_evidence)
+
+    def test_dual_handoff_rejects_mismatched_identity_policy_or_bytes(self):
+        bridge = comparison_bridge
+        nonce = "b" * 32
+        report = payload(snapshot_binding={"head_sha256": "a" * 64})
+        identity = bridge._cache_identity(report, nonce)
+        block = {"schema": identity["block_schema"], "stock_id": "2376", "signal_date": "2026-10-22",
+                 "comparison_policy": identity["comparison_policy"], "availability_cutoff": identity["availability_cutoff"],
+                 "source_pin_mode": "analysis_pinned_head", "source_head_sha256": "a" * 64, "metrics": [], "notes": []}
+
+        def seal(bound, result, schema=bridge.CACHE_SCHEMA):
+            envelope = {"schema": schema, "identity_sha256": hashlib.sha256(bridge._canonical(bound)).hexdigest(),
+                        "block": result,
+                        "block_sha256": hashlib.sha256(bridge._canonical(result)).hexdigest()}
+            raw = bridge._canonical(envelope) + b"\n"
+            return raw, envelope, hashlib.sha256(raw).hexdigest()
+
+        raw, envelope, digest = seal(identity, block)
+        report["report_comparison"] = copy.deepcopy(block)
+        self.assertNotIn("identity", envelope)
+        self.assertEqual(envelope["identity_sha256"], hashlib.sha256(bridge._canonical(identity)).hexdigest())
+        with patch.object(bridge, "_read_cache", return_value=(raw, envelope)):
+            self.assertEqual(bridge.cache_handoff_digest("unused", nonce, report), digest)
+            self.assertEqual(bridge._read_matching_cache("unused", nonce, identity, digest)[1], block)
+            with self.assertRaises(ValueError):
+                bridge._read_matching_cache("unused", nonce, identity, "0" * 64)
+            report["report_comparison"]["notes"].append("not the parent's report")
+            self.assertIsNone(bridge.cache_handoff_digest("unused", nonce, report))
+        for boundary in ("job_nonce", "head_sha256", "asof", "availability_cutoff", "comparison_policy",
+                         "engine_sha256", "analysis_sha256", "bridge_sha256"):
+            with self.subTest(boundary=boundary):
+                raw, envelope, digest = seal({**identity, boundary: "different"}, block)
+                with patch.object(bridge, "_read_cache", return_value=(raw, envelope)):
+                    with self.assertRaises(ValueError):
+                        bridge._read_matching_cache("unused", nonce, identity, digest)
+        for changed, schema in ((dict(block, signal_date="2026-10-21"), bridge.CACHE_SCHEMA),
+                                (dict(block, comparison_policy="old"), bridge.CACHE_SCHEMA),
+                                (block, "stock-report-comparison-job-cache-v1")):
+            raw, envelope, digest = seal(identity, changed, schema)
+            with patch.object(bridge, "_read_cache", return_value=(raw, envelope)):
+                with self.assertRaises(ValueError):
+                    bridge._read_matching_cache("unused", nonce, identity, digest)
 
 
 if __name__ == "__main__":

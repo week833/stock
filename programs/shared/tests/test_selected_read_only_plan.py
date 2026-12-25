@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import hashlib
+import io
 import json
 import os
 import sys
@@ -19,6 +21,7 @@ for directory in (SHARED, SHARED.parent / "single_stock_analysis" / "src"):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
 
+import stock_data_sources as sealed
 import stock_daily_candidate_runtime as runtime
 import stock_daily_selected_deployment as selected
 import stock_query_projection as query
@@ -387,6 +390,670 @@ def test_stream_checks_hash_and_size_at_eof_without_disk_copy(case):
     assert case.state.iterator_closed == 1 and not case.cache.exists()
 
 
+@pytest.fixture
+def sealed_reader(case):
+    @contextlib.contextmanager
+    def open_reader(raw, route, **overrides):
+        entry = {"route_id": route, "path": case.source.name, "status": "complete",
+            "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), **overrides}
+        manifest = runtime._canonical({"schema": "stock-data-publication-v1", "datasets": [entry]})
+        case.source.write_bytes(raw)
+        (case.central / "manifest.json").write_bytes(manifest)
+        item = dict(case.item, artifact_descriptor=entry, parent_identity=hashlib.sha256(manifest).hexdigest())
+        with sealed.PublishedSources([sealed.SourceSpec("manifest_json", case.central, "manifest.json",
+                "shared_market_data")], row_cache_dir=case.cache) as sources:
+            yield sources, item
+    return open_reader
+
+
+@pytest.mark.parametrize("layout", ["root", "multi", "empty_preferred", "no_matches", "global"])
+def test_sealed_stream_single_parse_preserves_rows_order_and_binding(case, sealed_reader, monkeypatch, layout):
+    route = "global_market_history" if layout == "global" else case.route
+    payloads = {"root": case.rows, "multi": {"rows": [42], "unknown": [False], "records": case.rows,
+        "data": case.rows[::-1]}, "empty_preferred": {"records": case.rows, "data": [], "rows": [42]},
+        "no_matches": {"records": [case.rows[1], case.rows[-1]]}, "global": {"records": case.rows}}
+    expected = {"root": [0, 2, 3, 4], "multi": [4, 3, 2, 0], "empty_preferred": [],
+        "no_matches": [], "global": [0, 1, 2, 3, 4]}[layout]
+    calls, original = [], sealed._JSONStream.rows
+
+    def counted_rows(self, selected, found, payload_metadata, row_callback=None, *, array_scan=None):
+        calls.append(selected)
+        yield from original(self, selected, found, payload_metadata, row_callback, array_scan=array_scan)
+
+    monkeypatch.setattr(sealed._JSONStream, "rows", counted_rows)
+    case.forbid_writes()
+    with sealed_reader(json.dumps(payloads[layout]).encode("utf-8"), route) as (sources, item):
+        args = (item, route, case.stocks, case.start, case.end, case.cache)
+        legacy = SimpleNamespace(iter_artifact_rows=sources.iter_artifact_rows)
+        old_rows, old_binding = runtime._read_route(legacy, *args, read_only=True)
+        assert len(calls) == 2
+        calls.clear()
+        rows, binding = runtime._read_route(sources, *args, read_only=True)
+        assert calls == [None]
+        assert rows == old_rows == [case.rows[index] for index in expected]
+        assert binding == old_binding and take_plan(binding)["reader"] == "sealed_stream_fallback"
+        assert sources._reader_owner.users == 0 and not sources.diagnostics
+    assert not case.cache.exists()
+
+
+@pytest.mark.parametrize(("raw", "overrides", "message"), [
+    (b'{"data":[{"stock_id":"2330"}]}', {"size": 1}, "artifact size mismatch"),
+    (b'{"data":[],"rows":[{"stock_id":"2330"}]}', {"record_count": 1}, "record count mismatch"),
+    (b'{"data":[{"stock_id":"2330"}]} trailing', {}, "trailing JSON content"),
+    (b'{"data":[{"stock_id":"2330"}],"rows":[{"x":0,"x":1}]}', {}, "duplicate JSON key"),
+    (b'{"data":[{"stock_id":"2330"}],"other":[NaN]}', {}, "nonstandard JSON number"),
+    (b'{"unknown":[{"stock_id":"2330"}]}', {}, "unsupported row payload"),
+])
+def test_sealed_stream_invalid_artifact_exposes_no_rows(case, sealed_reader, raw, overrides, message):
+    route = "official_market_daily"
+    with sealed_reader(raw, route, **overrides) as (sources, item):
+        with pytest.raises(runtime.CandidateRuntimeError, match="ambiguous_or_missing"):
+            runtime._read_only_stream(sources, item, route, case.stocks, case.start, case.end)
+        assert message in sources.diagnostics[-1]
+        assert not sources.descriptor()["artifacts"]
+
+
+def test_sealed_stream_detects_same_size_same_mtime_tamper(case, sealed_reader):
+    with sealed_reader(case.raw, case.route) as (sources, item):
+        stamp = case.source.stat()
+        changed = case.raw.replace(b"120", b"900", 1)
+        assert changed != case.raw and len(changed) == len(case.raw)
+        case.source.write_bytes(changed)
+        os.utime(case.source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        with pytest.raises(runtime.CandidateRuntimeError, match="ambiguous_or_missing"):
+            runtime._read_only_stream(sources, item, case.route, case.stocks, case.start, case.end)
+        assert "artifact hash mismatch" in sources.diagnostics[-1]
+
+
+def test_sealed_stream_rechecks_file_identity_before_exposing_buffered_rows(case, sealed_reader):
+    with sealed_reader(case.raw, case.route) as (sources, _):
+        with contextlib.closing(sources.iter_filtered_artifact_rows(case.route, lambda row: True)) as artifacts:
+            _, rows = next(artifacts)
+        with contextlib.closing(rows):
+            assert sources._reader_owner.users == 1
+            replacement = case.central / "replacement.json"
+            replacement.write_bytes(b"[]")
+            replacement.replace(case.source)
+            with pytest.raises(ValueError, match="artifact changed before parsing"):
+                next(rows)
+        assert sources._reader_owner.users == 0
+
+
+@pytest.mark.parametrize("use_session", [False, True])
+def test_sealed_stream_selected_non_object_keeps_predicate_error(case, sealed_reader, use_session):
+    with sealed_reader(b'{"data":[{},42]}', case.route) as (sources, _):
+        with (runtime.selected_read_session() if use_session else contextlib.nullcontext()):
+            if use_session:
+                _session_pin(sources)
+            with pytest.raises(runtime.CandidateRuntimeError, match="\u975e\u7269\u4ef6"):
+                _session_read(case, sources, case.route, case.start, case.end)
+            if use_session:
+                assert runtime._selected_session_bucket("sealed_stream_rows") == {}
+
+
+def test_partitioned_sealed_stream_retains_original_reader(case, sealed_reader, monkeypatch):
+    calls = []
+    route = "official_market_daily"
+
+    def partition_rows(root, ref, *, route_id=None):
+        calls.append(route_id)
+        assert root == case.central and ref["route_id"] == route
+        yield from case.rows
+
+    bridge = sealed.market_daily_reader
+    monkeypatch.setattr(bridge, "physical_refs", lambda *args: [])
+    monkeypatch.setattr(bridge, "iter_rows", partition_rows)
+    with sealed_reader(b"partition fixture", route, body_format=bridge.BODY_FORMAT,
+            record_count=len(case.rows)) as (sources, item):
+        rows, binding = runtime._read_only_stream(sources, item, route, case.stocks, case.start, case.end)
+        assert calls == [None, route]
+        assert rows == case.expected and binding["reader"] == "sealed_stream_fallback"
+
+
+def test_selected_read_session_nested_buckets_cleanup_even_in_copied_context():
+    assert runtime._selected_session_bucket("rows") is None
+    with pytest.raises(RuntimeError, match="fixture failure"):
+        with runtime.selected_read_session():
+            rows = runtime._selected_session_bucket("rows")
+            pins = runtime._selected_session_bucket("pins")
+            saved_context = contextvars.copy_context()
+            rows["fixture"] = [1]
+            with runtime.selected_read_session():
+                assert runtime._selected_session_bucket("rows") is rows
+                assert runtime._selected_session_bucket("pins") is pins and not pins
+            raise RuntimeError("fixture failure")
+    assert rows == pins == {}
+    assert runtime._selected_session_bucket("rows") is None
+    assert saved_context.run(runtime._selected_session_bucket, "rows") is None
+
+
+def _session_read(case, sources, route, start, end, *, stocks=None, plan=None):
+    item, = sources.projection_artifacts(route)
+    return runtime._read_route(sources, item, route, case.stocks if stocks is None else stocks, start,
+        end, case.cache, read_only=True, reader_plan=plan)
+
+
+def _session_pin(sources):
+    return sources.validate_pinned_context(sources.snapshot_descriptor())
+
+
+@pytest.fixture
+def real_partition(case):
+    def build(route, *, unkeyed=False):
+        bridge = sealed.market_daily_reader
+        codec = bridge._codec()
+        objects = case.central / "_objects"
+        objects.mkdir()
+
+        def store(raw, digest, size):
+            path = objects / (digest + ".json")
+            path.write_bytes(raw)
+            return {"path": path.relative_to(case.central).as_posix(), "sha256": digest, "size": size}
+
+        rows = [
+            {"date": "2026-08-31", "stock_id": "2317", "close": 991},
+            {"date": "2026-09-01", "stock_id": "2330", "close": 100, "details": {"marks": [1]}},
+            {"date": "2026-09-01", "stock_id": "2317", "close": 880},
+            {"date": "2026-10-01", "stock_id": "2330", "close": 120},
+            {"date": "2026-10-01", "stock_id": "2317", "close": 990},
+        ]
+        if unkeyed:
+            rows.append({"date": "2026-10-01", "close": 123})
+        writer = codec.PartitionWriter(route, store)
+        for row in rows:
+            writer.row(row["date"], codec.canonical_row(row))
+        descriptor = writer.finish()
+        raw = codec.canonical_row(descriptor)
+        entry = dict(store(raw, hashlib.sha256(raw).hexdigest(), len(raw)), route_id=route,
+            body_format=bridge.BODY_FORMAT, status="complete", record_count=len(rows))
+        (case.central / "manifest.json").write_bytes(runtime._canonical({
+            "schema": "stock-data-publication-v1", "datasets": [entry]}))
+        spec = sealed.SourceSpec("manifest_json", case.central, "manifest.json", "shared_market_data")
+        narrow = ({"2330": "2026-09-01"}, {"2330": "2026-09-30"})
+        wide = ({"2330": "2026-08-01"}, {"2330": "2026-10-23"})
+        unselected_day = case.central / descriptor["days"][0]["ref"]["path"]
+        physical_paths = {entry["path"], *(day["ref"]["path"] for day in descriptor["days"])}
+        return SimpleNamespace(route=route, entry=entry, rows=rows, narrow=narrow, wide=wide,
+            unselected_day=unselected_day, physical_paths=physical_paths, logical_sha256=descriptor["logical_sha256"],
+            open=lambda: sealed.PublishedSources([spec], row_cache_dir=case.cache))
+
+    return build
+
+
+@contextlib.contextmanager
+def _count_partition_session():
+    import dis
+
+    bridge = sealed.market_daily_reader
+    read_code, verify_code = bridge.iter_rows.__code__, bridge.verify_selected_partition.__code__
+    instructions = {instruction.offset: instruction.opname for instruction in dis.get_instructions(read_code)}
+    counts = SimpleNamespace(parses=[], eof_rows=[], binds=[], verifies=[], before_proofs=[], full_proofs=[], events=[])
+    active = {}
+    previous = sys.getprofile()
+    if previous is not None and not callable(previous):
+        pytest.fail("cannot safely layer the partition observer over a native profiler")
+
+    def observe(frame, event, arg):
+        if previous is not None:
+            previous(frame, event, arg)
+        code = frame.f_code
+        if code is read_code:
+            if event == "call" and frame not in active:
+                args = frame.f_locals
+                entry = args[code.co_varnames[1]]
+                route = args["route_id"] or entry["route_id"]
+                assert route == entry["route_id"]
+                assert all(args[key] is None for key in ("start_date", "end_date", "as_of", "parse_float"))
+                counts.parses.append((route, entry["sha256"]))
+                counts.events.append("decode")
+                active[frame] = 0
+            elif event == "return" and frame in active:
+                # Generators also emit call/return on each resume/yield.
+                opcode = instructions.get(frame.f_lasti)
+                if opcode in ("YIELD_VALUE", "YIELD_FROM") and arg is not None:
+                    active[frame] += 1
+                else:
+                    rows = active.pop(frame)
+                    if opcode in ("RETURN_VALUE", "RETURN_CONST"):
+                        counts.eof_rows.append(rows)
+        elif code is verify_code and event in ("call", "return"):
+            args = frame.f_locals
+            before = args["before_decode"]
+            if event == "call":
+                entry = args[code.co_varnames[1]]
+                claim = (args["route_id"], entry["sha256"])
+                (counts.binds if before else counts.verifies).append(claim)
+                counts.events.append("bind" if before else "hash")
+            elif arg is not None:
+                (counts.before_proofs if before else counts.full_proofs).append(arg)
+
+    try:
+        sys.setprofile(observe)
+        yield counts
+    finally:
+        sys.setprofile(previous)
+        active.clear()
+
+
+@pytest.mark.parametrize("route", ["official_market_daily", "finmind_price_adj"])
+def test_partition_session_reuses_only_verified_stock_rows_across_readers_and_periods(case, real_partition, route):
+    partition = real_partition(route)
+    with partition.open() as first, partition.open() as second:
+        baseline_narrow = _session_read(case, first, route, *partition.narrow)
+        baseline_wide = _session_read(case, second, route, *partition.wide)
+    selected_rows = [row for row in partition.rows if row["stock_id"] == "2330"]
+    assert baseline_narrow[0] == selected_rows[:1] and baseline_wide[0] == selected_rows
+    narrow_plan = baseline_narrow[1]["_selected_read_plan"]
+    wide_plan = baseline_wide[1]["_selected_read_plan"]
+    assert narrow_plan["predicate"] != wide_plan["predicate"]
+
+    claim = (route, partition.entry["sha256"])
+    case.forbid_writes()
+    with (_count_partition_session() as counts, runtime.selected_read_session(),
+            partition.open() as first, partition.open() as second):
+        _session_pin(first)
+        _session_pin(second)
+        narrow = _session_read(case, first, route, *partition.narrow, plan=narrow_plan)
+        assert narrow == baseline_narrow
+        narrow[0][0]["details"]["marks"].append(99)
+        assert counts.events == ["bind", "decode", "hash"]
+        (_, receipt), = runtime._selected_session_bucket("sealed_stream_rows").values()
+        before, = counts.before_proofs
+        full, = counts.full_proofs
+        assert before.bytes_verified is False and full.bytes_verified is True
+        assert before == full == receipt.partition_proof
+        assert receipt.partition_proof.bytes_verified is True
+        assert full.logical_sha256 == partition.logical_sha256 and full.row_count == len(partition.rows)
+        assert {record[0] for record in full.physical} == partition.physical_paths
+        assert receipt.count == len(partition.rows)
+        assert all(type(row) is sealed._SelectedPartitionObject for row in receipt.rows)
+        thawed = [sealed._thaw_selected_partition_row(row) for row in receipt.rows]
+        assert thawed == selected_rows
+        details = dict(receipt.rows[0].items)["details"]
+        assert type(details) is sealed._SelectedPartitionObject
+        assert type(dict(details.items)["marks"]) is sealed._SelectedPartitionArray
+        with pytest.raises(runtime.CandidateRuntimeError, match="read_plan_route_or_predicate_mismatch"):
+            _session_read(case, second, route, *partition.wide, plan=narrow_plan)
+        assert counts.events == ["bind", "decode", "hash"]
+        assert _session_read(case, second, route, *partition.wide, plan=wide_plan) == baseline_wide
+        assert _session_read(case, first, route, *partition.narrow, plan=narrow_plan) == baseline_narrow
+        assert counts.parses == [claim] and counts.eof_rows == [len(partition.rows)]
+        assert counts.binds == [claim] and counts.verifies == [claim] * 3
+        assert counts.events == ["bind", "decode", "hash", "hash", "hash"]
+        assert len(counts.full_proofs) == 3 and all(proof.bytes_verified for proof in counts.full_proofs)
+    assert not case.cache.exists()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_partition_session_rejects_same_size_mtime_tamper_and_discards_receipt(case, real_partition, replay):
+    route = "official_market_daily"
+    partition = real_partition(route)
+    path = partition.unselected_day
+    old, stamp = path.read_bytes(), path.stat()
+    changed = old.replace(b"991", b"992", 1)
+    assert len(changed) == len(old) and changed != old
+    case.forbid_writes()
+    with _count_partition_session() as counts, runtime.selected_read_session():
+        if replay:
+            with partition.open() as first:
+                _session_pin(first)
+                _session_read(case, first, route, *partition.narrow)
+            assert runtime._selected_session_bucket("sealed_stream_rows")
+        before_event = len(counts.events)
+        with partition.open() as damaged:
+            _session_pin(damaged)
+            path.write_bytes(changed)
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            assert (path.stat().st_size, path.stat().st_mtime_ns) == (stamp.st_size, stamp.st_mtime_ns)
+            with pytest.raises(ValueError):
+                _session_read(case, damaged, route, *partition.narrow)
+        assert runtime._selected_session_bucket("sealed_stream_rows") == {}
+        if replay:
+            assert counts.events[before_event:] == ["hash"] and len(counts.full_proofs) == 1
+        else:
+            assert not counts.eof_rows and not counts.full_proofs
+        path.write_bytes(old)
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        after_failure = len(counts.parses)
+        with partition.open() as restored:
+            _session_pin(restored)
+            rows, _ = _session_read(case, restored, route, *partition.narrow)
+        assert rows == [partition.rows[1]] and len(counts.parses) == after_failure + 1
+    assert not case.cache.exists()
+
+
+def test_partition_session_preserves_unkeyed_output_without_publishing_a_stock_receipt(case, real_partition):
+    route = "finmind_price_adj"
+    partition = real_partition(route, unkeyed=True)
+    with partition.open() as baseline:
+        expected = _session_read(case, baseline, route, *partition.wide)
+    assert expected[0][-1] == partition.rows[-1]
+    case.forbid_writes()
+    with (_count_partition_session() as counts, runtime.selected_read_session(),
+            partition.open() as first, partition.open() as second):
+        for sources in (first, second):
+            _session_pin(sources)
+            assert _session_read(case, sources, route, *partition.wide) == expected
+            assert runtime._selected_session_bucket("sealed_stream_rows") == {}
+    assert counts.eof_rows == [len(partition.rows)] * 2
+    assert counts.events == ["bind", "decode", "hash"] * 2
+
+
+@pytest.mark.parametrize("member", ["iter_rows", "verify_selected_partition"])
+def test_partition_session_key_refuses_mismatched_route_format_and_engine(
+        case, real_partition, monkeypatch, member):
+    route = "official_market_daily"
+    partition = real_partition(route)
+    bridge = sealed.market_daily_reader
+    original = getattr(bridge, member)
+    with runtime.selected_read_session(), partition.open() as sources:
+        item, = sources.projection_artifacts(route)
+        args = (case.stocks, *partition.narrow)
+        bucket, key, bounds, previous = runtime._selected_stream_request(sources, item, route, *args)
+        assert bounds == (None, None) and previous is None
+        marker = object()
+        bucket[key] = (bounds, marker)
+        assert runtime._selected_stream_request(sources, item, "finmind_price_adj", *args) is None
+        bad = dict(item, artifact_descriptor=dict(item["artifact_descriptor"], body_format="unknown"))
+        assert runtime._selected_stream_request(sources, bad, route, *args) is None
+        monkeypatch.setattr(bridge, member, lambda *a, **k: original(*a, **k))
+        _, new_key, _, previous = runtime._selected_stream_request(sources, item, route, *args)
+        assert key != new_key and previous is None
+
+
+@pytest.mark.parametrize("global_route", [False, True])
+def test_session_reuses_verified_raw_rows_across_readers_and_periods(case, sealed_reader, monkeypatch, global_route):
+    route = "global_market_history" if global_route else case.route
+    case.rows[0]["nested"] = {"marks": [1]}
+    raw = runtime._canonical({"records": case.rows})
+    calls, verified, parse, verify = [], [], sealed._JSONStream.rows, sealed._verify_file
+
+    def counted_rows(self, selected, found, metadata, row_callback=None, *, array_scan=None):
+        calls.append(selected)
+        yield from parse(self, selected, found, metadata, row_callback, array_scan=array_scan)
+
+    def counted_verify(root, ref, **kwargs):
+        verified.append(ref.get("path", ref.get("ref")))
+        return verify(root, ref, **kwargs)
+
+    monkeypatch.setattr(sealed._JSONStream, "rows", counted_rows)
+    monkeypatch.setattr(sealed, "_verify_file", counted_verify)
+    monkeypatch.setattr(sealed, "_write_row_cache", lambda *a, **k: pytest.fail("unexpected persistent row cache"))
+    case.forbid_writes()
+    wide = (case.start, case.end)
+    narrow = ("2026-09-01", "2026-09-30")
+    first, second = (wide, narrow) if global_route else (narrow, wide)
+    spec = sealed.SourceSpec("manifest_json", case.central, "manifest.json", "shared_market_data")
+
+    with sealed_reader(raw, route) as (source, _):
+        baseline = [_session_read(case, source, route, *window) for window in (first, second)]
+        calls.clear()
+        with runtime.selected_read_session():
+            _session_pin(source)
+            got = _session_read(case, source, route, *first)
+            assert got == baseline[0]
+            got[0][0]["nested"]["marks"].append(99)
+            with sealed.PublishedSources([spec]) as another, runtime.selected_read_session():
+                _session_pin(another)
+                assert _session_read(case, another, route, *second) == baseline[1]
+                assert _session_read(case, another, route, *first,
+                    plan=baseline[0][1]["_selected_read_plan"]) == baseline[0]
+            assert calls == [None] and verified == [case.source.name, case.source.name]
+        with runtime.selected_read_session():
+            _session_pin(source)
+            assert _session_read(case, source, route, *second) == baseline[1]
+        assert calls == [None, None]
+    assert not case.cache.exists()
+
+
+@pytest.mark.parametrize("global_route", [False, True])
+def test_session_stream_predicates_keep_aliases_boundaries_and_plan(case, sealed_reader, monkeypatch, global_route):
+    route = "global_market_history" if global_route else case.route
+    source_rows = [
+        {"stock_id": 2330, "date": "unknown", "observation_date": "2026-09-01", "mark": 1},
+        {"stock_id": None, "data_id": "2317", "date": "2026-09-30", "mark": 2},
+        {"data_id": "2330", "code": "2317", "date": "2026-09-30", "mark": 3},
+        {"code": "2330", "report_date": "2026-10-01", "mark": 4},
+        {"stock_id": "2317", "data_id": "2330", "date": "2026-09-15", "mark": 5},
+        {"mark": 6},
+        {"code": "", "date": "2026-09-30", "mark": 7},
+        {"stock_id": "2330", "date": "2026-08-31", "observation_date": "2026-09-30", "mark": 8},
+    ]
+    start, end = "2026-09-01", "2026-09-30"
+    if not global_route:
+        start, end = {"2330": start}, {"2330": end}
+    original_day = runtime._day
+    original_read = sealed.PublishedSources.iter_selected_session_artifact_rows
+    day_calls, collected, checked = [], [], []
+
+    def counted_day(value):
+        day_calls.append(value)
+        return original_day(value)
+
+    def traced_read(self, route, selected, *, item, collect, reusable, captured):
+        def trace(predicate, log):
+            def wrapped(row):
+                before = len(day_calls)
+                matches = predicate(row)
+                log.append((row["mark"], tuple(day_calls[before:])))
+                return matches
+            return wrapped
+        return original_read(self, route, trace(selected, checked), item=item,
+            collect=trace(collect, collected), reusable=reusable, captured=captured)
+
+    monkeypatch.setattr(runtime, "_day", counted_day)
+    monkeypatch.setattr(sealed.PublishedSources, "iter_selected_session_artifact_rows", traced_read)
+    case.forbid_writes()
+    with sealed_reader(runtime._canonical({"data": source_rows}), route) as (source, _):
+        baseline = _session_read(case, source, route, start, end)
+        expected = [1, 2, 3, 5, 6, 7] if global_route else [1, 2, 3, 6]
+        assert [row["mark"] for row in baseline[0]] == expected
+        with runtime.selected_read_session():
+            _session_pin(source)
+            actual = _session_read(case, source, route, start, end)
+            plan = actual[1]["_selected_read_plan"]
+            assert actual == baseline and plan["reader"] == "sealed_stream_fallback"
+            assert _session_read(case, source, route, start, end, plan=plan) == baseline
+
+    first_valid_date = (1, ("unknown", "2026-09-01"))
+    assert first_valid_date in checked
+    if global_route:
+        assert first_valid_date in collected
+    else:
+        assert collected and all(not calls for _, calls in collected)
+    assert not case.cache.exists()
+
+
+@pytest.mark.parametrize("start", [{}, {"2330": None, "2317": "2026-09-01"}, {"2317": "2026-09-01"}])
+def test_session_stream_filter_leaves_non_singleton_bounds_to_original_predicate(start):
+    fallback = object()
+    assert runtime._selected_stream_filter(fallback, "2330", True, start, None) is fallback
+
+
+def test_session_artifact_same_size_mtime_tamper_is_not_reused(case, sealed_reader):
+    with sealed_reader(case.raw, case.route) as (source, _), runtime.selected_read_session():
+        _session_pin(source)
+        _session_read(case, source, case.route, case.start, case.end)
+        stamp = case.source.stat()
+        changed = case.raw.replace(b"120", b"900", 1)
+        assert len(changed) == len(case.raw) and changed != case.raw
+        case.source.write_bytes(changed)
+        os.utime(case.source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        with pytest.raises(runtime.CandidateRuntimeError, match="ambiguous_or_missing"):
+            _session_read(case, source, case.route, case.start, case.end)
+        assert "artifact hash mismatch" in source.diagnostics[-1]
+        assert runtime._selected_session_bucket("sealed_stream_rows") == {}
+
+
+def test_session_global_outside_coverage_reparses_and_failed_plan_does_not_publish(case, sealed_reader, monkeypatch):
+    parse, calls = sealed._JSONStream.rows, []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        yield from parse(*args, **kwargs)
+
+    route = "global_market_history"
+    monkeypatch.setattr(sealed._JSONStream, "rows", counted)
+    with sealed_reader(case.raw, route) as (source, _), runtime.selected_read_session():
+        _session_pin(source)
+        narrow = _session_read(case, source, route, "2026-09-01", case.end)
+        wide = _session_read(case, source, route, case.start, case.end)
+        assert len(wide[0]) > len(narrow[0]) and len(calls) == 2
+        bad_plan = dict(wide[1]["_selected_read_plan"], binding_sha256="0" * 64)
+        with pytest.raises(runtime.CandidateRuntimeError, match="read_plan_evidence_mismatch"):
+            _session_read(case, source, route, case.start, case.end, plan=bad_plan)
+        assert len(calls) == 2 and runtime._selected_session_bucket("sealed_stream_rows") == {}
+
+
+def test_session_does_not_override_a_new_native_reader_or_reuse_after_parser_change(case, sealed_reader, monkeypatch):
+    parse, calls = sealed._JSONStream.rows, []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        yield from parse(*args, **kwargs)
+
+    monkeypatch.setattr(sealed._JSONStream, "rows", counted)
+    with sealed_reader(case.raw, case.route) as (source, _), runtime.selected_read_session():
+        _session_pin(source)
+        expected, original = _session_read(case, source, case.route, case.start, case.end)
+        case.seed_native()
+        rows, native = _session_read(case, source, case.route, case.start, case.end)
+        assert rows == expected and native["reader"] == "sealed_projection" and len(calls) == 1
+        predicate = runtime._row_selected
+        monkeypatch.setattr(runtime, "_row_selected", lambda *args: predicate(*args))
+        repeated = _session_read(case, source, case.route, case.start, case.end, plan=original["_selected_read_plan"])
+        assert repeated == (expected, original) and len(calls) == 2
+
+
+@pytest.fixture
+def bound_pin(case, monkeypatch):
+    root = case.central.resolve()
+    monkeypatch.setattr(sealed, "_CANONICAL_SHARED_MARKET_DATA_ROOT", root)
+    entry = dict(case.item["artifact_descriptor"], route_id=case.route)
+    raw = runtime._canonical({"schema": sealed.PUBLICATION_SCHEMA_V1, "datasets": [entry]})
+    digest = hashlib.sha256(raw).hexdigest()
+    path = root / sealed.PUBLICATION_ARCHIVE_DIRNAME / (digest + ".json")
+    path.parent.mkdir()
+    path.write_bytes(raw)
+    calls = []
+    original = sealed._stream_pin_document
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sealed, "_stream_pin_document", counted)
+
+    def binding():
+        state = dict(source_id="shared_market_data", kind="manifest_json", snapshot_id=digest, index=0,
+            root=root, identity={"manifest_sha256": digest, "manifest_path": str(path)}, errors={},
+            entries={case.route: [(copy.deepcopy(entry), copy.deepcopy(entry))]})
+        return sealed._ManifestPinBinding(state, {})
+
+    return SimpleNamespace(path=path, raw=raw, root=root, digest=digest, calls=calls, binding=binding)
+
+
+@pytest.mark.parametrize("change", ["entry", "ref", "errors", "identity", "file"])
+def test_bound_pin_session_only_skips_parse_for_same_actual_binding(bound_pin, case, change):
+    pin = bound_pin
+    with runtime.selected_read_session():
+        assert sealed._verify_pin_file(pin.path, pin.digest, pin.binding(), pin.root) == len(pin.raw)
+        assert sealed._verify_pin_file(pin.path, pin.digest, pin.binding(), pin.root) == len(pin.raw)
+        assert len(pin.calls) == 1
+        binding = pin.binding()
+        ref, entry = binding.state["entries"][case.route][0]
+        if change == "entry":
+            entry["status"] = "failed"
+        elif change == "ref":
+            ref["size"] += 1
+        elif change == "errors":
+            binding.pinned_errors[case.route] = "fixture changed error"
+        elif change == "identity":
+            binding.state["identity"]["producer_id"] = "fixture changed authority"
+        else:
+            stamp = pin.path.stat()
+            changed = pin.raw.replace(b"complete", b"tampered", 1)
+            assert changed != pin.raw and len(changed) == len(pin.raw)
+            pin.path.write_bytes(changed)
+            os.utime(pin.path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        with pytest.raises(ValueError, match="pin_(?:binding|hash)_mismatch"):
+            sealed._verify_pin_file(pin.path, pin.digest, binding, pin.root)
+        assert len(pin.calls) == 2 and not runtime._selected_session_bucket("bound_manifest_pins")
+
+
+def test_bound_pin_session_excludes_mutable_paths_custom_bindings_and_separate_jobs(bound_pin, tmp_path):
+    pin = bound_pin
+    mutable = tmp_path / "current.json"
+    mutable.write_bytes(pin.raw)
+    for _ in range(2):
+        with runtime.selected_read_session():
+            sealed._verify_pin_file(pin.path, pin.digest, pin.binding(), pin.root)
+            sealed._verify_pin_file(mutable, pin.digest, pin.binding(), pin.root)
+            sealed._verify_pin_file(pin.path, pin.digest, None, pin.root)
+    assert len(pin.calls) == 6
+
+
+def test_json_stream_large_value_batches_growth_and_keeps_chunk_boundaries(monkeypatch):
+    monkeypatch.setattr(sealed, "_CHUNK_SIZE", 7)
+    raw = ('[{"text":"' + '\u53f0\\u0061' * 1000 + '","number":1.25e-8},-12.50e+2] \r\n').encode("utf-8")
+    stream = sealed._JSONStream(io.BytesIO(raw))
+    calls, fill = [], stream.fill
+
+    def counted_fill(*args):
+        calls.append(args)
+        return fill(*args)
+
+    monkeypatch.setattr(stream, "fill", counted_fill)
+    assert list(stream.rows("root", set(), {})) == json.loads(raw)
+    assert len(calls) < 40 and stream.eof
+
+
+@pytest.mark.parametrize(("tail", "message"), [(b'"', "invalid or truncated JSON value"),
+    (b'\xe8\x87', "unexpected end of data"), (b'","same":0,"same":1}]', "duplicate JSON key")])
+def test_json_stream_large_value_keeps_strict_eof_errors(monkeypatch, tail, message):
+    monkeypatch.setattr(sealed, "_CHUNK_SIZE", 7)
+    raw = b'[{"text":"' + b'x' * 1024 + tail
+    with pytest.raises(ValueError, match=message):
+        list(sealed._JSONStream(io.BytesIO(raw)).rows("root", set(), {}))
+
+
+def test_predict_payloads_cleans_once_and_hashes_exact_legacy_canonical_bytes(monkeypatch):
+    import pandas as pd
+
+    source_manifest = [{"route": "fixture", "value": {7: (float("nan"), "\u53f0")}}]
+    inputs = {"prepared": {}, "records": [{"stock_id": "2330", "market": "TWSE"}],
+        "asof_by_market": {"TWSE": "2026-09-30"}, "market_sessions": {"TWSE": ["2026-10-01"]},
+        "snapshot": {"published_at": pd.Timestamp("2026-09-30")}, "source_manifest": source_manifest,
+        "panel": pd.DataFrame(columns=["stock_id"]), "data_quality_assessments": []}
+    candidate = SimpleNamespace(predict_candidate=lambda *args: pd.DataFrame())
+    original_import = runtime.importlib.import_module
+    monkeypatch.setattr(runtime.importlib, "import_module", lambda name, *args, **kwargs:
+        candidate if name == "stock_daily_candidate_model" else original_import(name, *args, **kwargs))
+    monkeypatch.setattr(runtime, "_model_binding", lambda *args: {"sha256": "fixture"})
+    monkeypatch.setattr(runtime, "_feature_limitations", lambda *args: ([], {}))
+    for name in ("_feature_values", "_stock_context", "_horizon_metrics"):
+        monkeypatch.setattr(runtime, name, lambda *args: {})
+    cleaned, original_clean = [], runtime._clean
+
+    def counted_clean(value):
+        if isinstance(value, dict) and value.get("schema") == runtime.REPORT_SCHEMA:
+            cleaned.append(value)
+        return original_clean(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "_clean", counted_clean)
+        payloads = runtime._predict_payloads({}, None, inputs, [1, 5], expected_model_sha256="fixture")
+    assert len(cleaned) == len(payloads) == 2
+    for payload in payloads:
+        unsigned = {key: value for key, value in payload.items() if key != "runtime_payload_sha256"}
+        legacy = json.dumps(original_clean(unsigned), ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), allow_nan=False).encode("utf-8")
+        assert payload["runtime_payload_sha256"] == hashlib.sha256(legacy).hexdigest()
+    payloads[0]["source_manifest"][0]["value"]["7"].append("changed")
+    assert payloads[1]["source_manifest"][0]["value"]["7"] == [None, "\u53f0"]
+    assert isinstance(source_manifest[0]["value"][7], tuple)
+
+
 def test_legacy_cache_plan_keeps_binding_and_missing_reference_fails_without_rebuild(case):
     case.seed_cache()
     args = (case.cache, runtime._cache_identity(case.item, case.route),
@@ -559,8 +1226,11 @@ def validator_fixture(case, monkeypatch, *, legacy=False, reader="stream"):
         "source_manifest": case.manifest(binding), "limitations": []}
     if not legacy:
         payload.update(storage_policy=selected.READ_ONLY_STORAGE_POLICY, read_plan=plan)
+    # The report carries no h63_xs block, so the job pins H63 as an explicit legacy display.
+    monkeypatch.setattr(selected, "_OVERLAY_ROOTS", {"63": case.root.resolve() / "h63"})
     job = {"schema": "single-stock-selected-runtime-binding-v1", "deployment_binding": deployment,
-        "head_sha256": case.head, "snapshot_fingerprint": "c" * 64}
+        "head_sha256": case.head, "snapshot_fingerprint": "c" * 64,
+        selected.OVERLAY_SOURCES_KEY: selected.pin_selected_overlay_sources(h63_source="legacy")}
     if not legacy:
         job["storage_policy"] = selected.READ_ONLY_STORAGE_POLICY
     observed = SimpleNamespace(inferences=0, receipts=0, bindings=0, fail=False, changed=False)
@@ -679,18 +1349,28 @@ def test_selected_inference_keeps_frozen_model_feature_checks_and_passes_explici
             "feature_module_sha256": hashlib.sha256(feature_raw).hexdigest(),
             "source_plan_by_horizon": {"63": []}}, "snapshot_binding": {"head_sha256": case.head}},
         "horizons": {"63": {"selected": {}}}}
+    report_context = {"schema": selected.REPORT_CONTEXT_SCHEMA, "stock_id": "2330",
+        "asof": "2026-10-16", "sources": [], "statuses": {}}
     original_import = selected.importlib.import_module
-    monkeypatch.setattr(selected.importlib, "import_module", lambda name, *args, **kwargs:
-        SimpleNamespace(__file__=str(feature_path)) if name == "stock_daily_feature_catalog"
-        else original_import(name, *args, **kwargs))
-    observed = SimpleNamespace(models=0, features=0, inputs=[], predictions=0)
+
+    def import_fixture(name, *args, **kwargs):
+        if name == "stock_daily_feature_catalog":
+            return SimpleNamespace(__file__=str(feature_path))
+        if name == "stock_report_analysis":
+            return SimpleNamespace(build_report_context=lambda *a, **k: report_context)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(selected.importlib, "import_module", import_fixture)
+    observed = SimpleNamespace(models=0, features=0, inputs=[], predictions=0, phases=[])
 
     def load_model(current):
         assert current == binding and selected._file_sha(model_path) == binding["model_sha256"]
+        assert observed.phases == (["data_check"] if use_progress else [])
         observed.models += 1
         return copy.deepcopy(model), model_path
 
     def load_inputs(ids, **kwargs):
+        assert observed.phases == (["data_check", "data_prepare"] if use_progress else [])
         observed.inputs.append(copy.deepcopy(kwargs))
         assert ids == ["2330"]
         if read_only:
@@ -698,16 +1378,20 @@ def test_selected_inference_keeps_frozen_model_feature_checks_and_passes_explici
             assert kwargs["read_plan"] == plan and kwargs["allow_full_scan"] is True
         else:
             assert not kwargs["allow_full_scan"] and not {"read_only", "persist_cache", "read_plan"} & kwargs.keys()
-        return {"prepared": {}, "source_manifest": [], "snapshot": {"head_sha256": case.head}, "read_plan": plan}
+        return {"prepared": {}, "source_frames": {}, "source_manifest": [],
+            "snapshot": {"head_sha256": case.head}, "read_plan": plan}
 
     def frozen(*args):
+        assert observed.phases == (["data_check", "data_prepare"] if use_progress else [])
         observed.features += 1
 
     def predict(current, path, inputs, horizons, **kwargs):
+        assert observed.phases == (["data_check", "data_prepare", "model"] if use_progress else [])
         assert current == model and path == model_path and horizons == (63,)
         assert kwargs["expected_model_sha256"] == binding["model_sha256"]
         observed.predictions += 1
-        return [{"horizon_sessions": 63, "feature_values": [120, 100], "prediction": {"expected_return": 0.015}}]
+        return [{"horizon_sessions": 63, "stock": {"stock_id": "2330"}, "asof": report_context["asof"],
+            "feature_values": [120, 100], "prediction": {"expected_return": 0.015}}]
 
     monkeypatch.setattr(selected, "_load_model", load_model)
     monkeypatch.setattr(selected, "load_selected_context", lambda head, current:
@@ -716,10 +1400,12 @@ def test_selected_inference_keeps_frozen_model_feature_checks_and_passes_explici
     monkeypatch.setattr(runtime, "load_candidate_inputs", load_inputs)
     monkeypatch.setattr(runtime, "_apply_frozen_schema", frozen)
     monkeypatch.setattr(runtime, "_predict_payloads", predict)
-    for _ in range(2):
+    for use_progress in (False, True):
         payload = selected._inference("2330", binding, (63,), case.cache, case.head,
-            read_only=read_only, read_plan=plan if read_only else None)[0]
+            read_only=read_only, read_plan=plan if read_only else None,
+            progress_callback=observed.phases.append if use_progress else None)[0]
         assert payload["prediction"] == {"expected_return": 0.015} and payload["feature_values"] == [120, 100]
+        assert payload["report_context"] == report_context
         if read_only:
             assert payload["storage_policy"] == "single-stock-read-only-inputs-v1" and payload["read_plan"] == plan
         else:

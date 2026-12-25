@@ -4,7 +4,7 @@
 
 `D:\TWStockData\shared_market_data`
 
-正式程式只從這個 canonical 根目錄讀取；MIX 的模型衍生快取、輸出與報表仍留在 MIX 專案內，不會混入原始資料。
+正式程式只從這個 canonical 根目錄讀取；MIX 的報告在 `D:\TWStockData\report\MIX`、模型與狀態在 `D:\TWStockData\program_data\mix`，不會混入原始資料。
 
 ## 正式資料分類
 
@@ -27,7 +27,7 @@
 
 `D:\stock\config\shared_data_paths.json`
 
-如需覆寫整個根目錄，只可使用絕對路徑環境變數 `STOCK_SHARED_DATA_ROOT`；程式會優先讀取目前程序的環境變數，未設定時才讀取 `D:\stock\.ENV`。相對路徑或不存在的明確覆寫會直接失敗，不會偷偷建立空資料夾。
+根目錄固定，不接受覆寫：只要目前程序設定了環境變數 `STOCK_SHARED_DATA_ROOT`（即使值相同），路徑檢查就會以 `stock_shared_root_override_forbidden` 失敗；檢查也不會讀取 `D:\stock\.ENV`。
 
 ## 執行前快速確認
 
@@ -63,7 +63,7 @@
 
 ## 已退役的遷移入口
 
-`RUN_MIGRATION.cmd` 與 `MIGRATE_SHARED_REFERENCE_DATA.ps1` 僅保留名稱相容性；現在只呼叫上述快速驗證，不再搬移、複製或覆寫任何資料。
+`RUN_MIGRATION.cmd` 與 `MIGRATE_SHARED_REFERENCE_DATA.ps1` 已退役，僅保留名稱：前者印出 `shared_data_migration_retired` 並以結束碼 78 結束，後者只顯示 `status=fail_closed` 就以錯誤停止。兩者都不執行任何驗證，也不搬移、複製或覆寫任何資料。
 
 `VERIFY_SHARED_REFERENCE_DATA.ps1` 的預設行為也只呼叫目前有效的 runtime path health-check，避免增量更新後把舊雜湊誤報為資料損毀。只有需要稽核首次切換時留下的歷史 manifest，才明確執行：
 
@@ -79,9 +79,13 @@
 
 要確認目前的 Central 資料，使用 `programs\cross_system_validation\RUN_ACCEPTANCE_CHECKS.cmd --structure-only`（選單 `6`），或 Central owner 的 `D:\TWStockData\services\market_update\market_update.cmd verify`（選單 `V1`）。
 
-## Current owner-seal v2 驗證（正式 acceptance evidence）
+## Current owner-seal v2 驗證（目前不會執行）
 
-目前中央資料的唯一 owner-seal 根目錄固定為：
+`VERIFY_SHARED_REFERENCE_DATA.ps1 -CurrentOwnerSeal` 目前只執行和預設模式相同的 runtime path health-check，
+並回傳它的結束碼：腳本在進入 owner-seal 核對之前就已結束，不會核對檔案雜湊，也不會寫出
+`verification_latest.json`。所以 exit 0 不代表完整性已核對；目前的 Central 資料請用上一節列出的兩個入口確認。
+
+以下是腳本內核對程式的設計內容。owner-seal 根目錄固定為：
 
 `D:\TWStockData\shared_market_data`
 
@@ -89,14 +93,14 @@ owner manifest 固定為：
 
 `D:\TWStockData\shared_market_data\_cowork_shared_data_manifest.json`
 
-需要核對目前中央資料完整檔案雜湊時，明確使用：
+參數為：
 
 ```powershell
 & "D:\stock\programs\shared_data_management\VERIFY_SHARED_REFERENCE_DATA.ps1" -CurrentOwnerSeal
 ```
 
-這個模式只接受 `cowork-shared-data-owner-seal-v2` / `schema_version=2`，會核對 destination identity、exclusion policy、canonical inventory 的 file count／總 bytes／aggregate／per-file hashes、每個檔案的 size／mtime／SHA-256，以及 reparse、traversal、duplicate、unknown lock 與 owner manifest 自身的 SHA-256。驗證結果的契約 schema 為 `shared-data-owner-seal-verification-v1`，預計原子寫入：
+核對程式只接受 `cowork-shared-data-owner-seal-v2` / `schema_version=2`，會核對 destination identity、exclusion policy、canonical inventory 的 file count／總 bytes／aggregate／per-file hashes、每個檔案的 size／mtime／SHA-256，以及 reparse、traversal、duplicate、unknown lock 與 owner manifest 自身的 SHA-256。驗證結果的契約 schema 為 `shared-data-owner-seal-verification-v1`，預計原子寫入：
 
 `D:\TWStockData\program_data\dstock_daily\state\shared_market_data_control\verification_latest.json`
 
-未執行 `-CurrentOwnerSeal` 前，不會產生或覆寫該 verification evidence；中央更新或 reseal 進行中也不得同時執行完整驗證。`-HistoricalBaseline` 仍只表示歷史稽核，預設模式仍是 runtime path health-check。
+`-HistoricalBaseline` 仍只表示歷史稽核，預設模式仍是 runtime path health-check。

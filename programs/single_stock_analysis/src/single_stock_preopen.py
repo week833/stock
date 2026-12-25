@@ -1,8 +1,7 @@
 """單股 H1「開盤前版」疊加層：只透過 stock_daily_preopen_reader 唯讀取用快照，不寫任何共用狀態。
 
-H1 報告優先顯示開盤前版快照中本股那一列（模型名稱、p_up、exp_ret、全市場／可交易名次、前一晚美股、
-describe(meta) 中其他列沒有的註記與必要揭露）。較舊可用快照保留原訊號／目標日並註記；快照真正不可用、
-讀取失敗或沒有本股時，回退 C0 基準並在報告醒目標示原因代碼。H63 不受影響。
+H1 報告只在開盤前版快照符合本股資料日及可確認的報告目標日時優先顯示該股數值。
+快照日期不符只保留歷史證據；快照不可用、讀取失敗或沒有本股時，回退底層估值並標示原因。H63 不受影響。
 
 原本的 C0／選定模型機器欄位（prediction、prob_up、expected_return）一律照舊，仍由原驗證程式重現；
 開盤前版內容另存於 payload['preopen_h1']，與報告一起封存（C0 路徑的 estimate_binding_sha256、
@@ -10,7 +9,7 @@ describe(meta) 中其他列沒有的註記與必要揭露）。較舊可用快�
 snapshot_sha256 與 model_sha256 留下可稽核的身分。
 
 來源開關（優先序：命令列 --h1-source ＞ 環境變數 DSTOCK_SINGLE_H1_SOURCE ＞ 預設 auto）：
-- auto：快照可用就用開盤前版，較舊日期註記沿用；真正不可用才回退 C0 基準並標示原因；
+- auto：只使用有效當期開盤前版，不可用時回退底層估值並標示原因；
 - preopen：必須使用開盤前版，不可用即停止（PreopenRequiredError，rc=2）；
 - c0：強制舊行為：不讀取開盤前版、不加入 preopen_h1 區塊。
 
@@ -34,6 +33,8 @@ DEFAULT_SOURCE = "auto"
 C0_BASE_LABEL = "C0 基準"
 SELECTED_BASE_LABEL = "C0 基準，單股已啟用選定模型"
 MODEL_LABEL_FALLBACK = "開盤前版 H1（HGB，含前一晚美股）"
+REPORT_RANKING_POLICY = "probability_return_profit_desc_v1"
+PROFIT_PER_LOT_LABEL = "每張預估獲利（元）"
 CALIBRATION_REPORT = Path(
     r"D:\TWStockData\program_data\stock_daily_c0\candidates\calibration_20261018\report\校正報告_20261018.md")
 H1_IMPROVE_REPORT = Path(
@@ -146,8 +147,12 @@ def disclosure_for(meta):
 REASON_ZH = {
     "preopen_no_latest": "尚無開盤前版快照",
     "preopen_schema_mismatch": "開盤前版指標檔格式不符",
-    "preopen_stale": "開盤前版快照的訊號日與本次分析資料日不同",
+    "preopen_stale": "開盤前版快照的訊號日早於本股資料日",
     "preopen_future_signal": "開盤前版快照的訊號日晚於本次分析資料日",
+    "preopen_target_expired": "開盤前版目標日已達本股資料日或更早",
+    "preopen_target_mismatch": "開盤前版目標日與本次報告目標日不同",
+    "preopen_base_target_invalid": "本次報告提供的目標日無效",
+    "preopen_base_target_missing": "本次正式報告缺少目標日，無法確認開盤前版是否對應本次預測",
     "preopen_snapshot_missing": "開盤前版快照檔缺失",
     "preopen_snapshot_sha_mismatch": "開盤前版快照雜湊不符",
     "preopen_snapshot_columns": "開盤前版快照欄位不完整",
@@ -167,7 +172,8 @@ US_STATUS_ZH = {"ok": "前一晚美股收盤已納入", "holiday": "前一晚美
 _META_KEYS = ("schema", "snapshot_schema", "run_id", "signal_date", "target_date", "target_date_source", "snapshot",
               "snapshot_sha256", "rows", "model_id", "model_sha256", "recipe", "created_at", "us_overnight",
               "gate_us_up", "central_head_sha256", "fixture", "chips_freshness", "degraded",
-              "calendar_note_zh", "ledger_note_zh", "snapshot_note_zh", "snapshot_freshness")
+              "calendar_note_zh", "ledger_note_zh", "snapshot_note_zh", "snapshot_freshness",
+              "ranking_policy", "ranking_rule", "profit_basis", "profit_shares", "profit_costs_included")
 _ROW_KEYS = ("signal_date", "target_date", "stock_id", "market", "p_up", "p_up_raw", "exp_ret", "exp_ret_raw",
              "rank", "rank_tradable", "tradable", "signal_close", "adj_close", "amt20", "feature_coverage")
 
@@ -266,21 +272,24 @@ def _unavailable(block, source, reason, detail="", meta=None):
     return _fallback(block, reason, detail, meta=meta)
 
 
-def _gate_text(gate, other_day):
-    """前一晚美股漲跌；快照較舊或目標日不同（other_day）時，漲跌屬於快照自己的目標日，本次不判定建議日。"""
-    if not isinstance(gate, bool):
-        return "前一晚美股漲跌未知"
-    text = "前一晚美股收漲" if gate else "前一晚美股未收漲"
-    if other_day:
-        return text + "（以快照目標日計，本次不判定建議日）"
-    return text + ("（建議日）" if gate else "（非建議日）")
+def _date_unavailable(block, source, reason, *, signal, target, base_target, meta, row):
+    expired = "（已到期）" if target <= block["expected_signal_date"] else ""
+    dates = (f"原訊號日 {cd.display_day(signal)}、原目標日 {cd.display_day(target)}{expired}；"
+             f"本次目標日 {cd.display_day(base_target, empty='未確認')}")
+    block = _unavailable(block, source, reason, dates, meta=meta)
+    # These are snapshot observations, not prediction fields of the current report.
+    block.update(base_target_date=base_target, observed_row=row,
+                 notice=f"開盤前版僅供歷史查核（{reason}）：{dates}；"
+                        f"本次僅顯示 {block['fallback_label']} 的當期估值（如有）")
+    return block
 
 
 def build_h1_block(stock, expected_signal_date, *, source=None, root=None, base_label=C0_BASE_LABEL,
                    consumer="single_c0", base_target_date=None):
     """回傳本股的開盤前版 H1 區塊（status=used／fallback／disabled）。
 
-    expected_signal_date 為本次單股分析本股所屬市場的資料日；較舊快照保留原日期，未來訊號仍拒用。
+    expected_signal_date 是本股所屬市場的資料日。正式 selected 須確認 base_target_date，其他呼叫未提供時
+    仍檢查訊號日及目標是否已到期，一律不以系統時間或平日推算目標日。
     source=None 時讀 DSTOCK_SINGLE_H1_SOURCE（預設 auto）。source=preopen 且不可用時丟
     PreopenRequiredError；auto 時任何讀取錯誤（Exception）都只回退，不中斷 C0 報告。
     """
@@ -298,7 +307,7 @@ def build_h1_block(stock, expected_signal_date, *, source=None, root=None, base_
     block["model_label"] = getattr(reader, "MODEL_LABEL", MODEL_LABEL_FALLBACK)
     try:
         block["root"] = str(reader.root_dir(root))
-        snapshot = reader.load_latest(root, expected_signal_date=expected)
+        snapshot = reader.with_report_ranks(reader.load_latest(root, expected_signal_date=expected))
     except reader.PreopenUnavailable as exc:
         return _unavailable(block, source, exc.reason, exc.detail)
     except Exception as exc:  # noqa: BLE001 - 損壞的快照不可讓 C0 報告失敗
@@ -307,57 +316,85 @@ def build_h1_block(stock, expected_signal_date, *, source=None, root=None, base_
     signal, declared_target = _day(meta.get("signal_date")), _day(meta.get("target_date"))
     if signal is not None and signal > expected:
         return _unavailable(block, source, "preopen_future_signal", f"signal_date={signal} analysis_asof={expected}", meta=meta)
-    meta_summary = {key: _clean(meta.get(key)) for key in _META_KEYS if key in meta}
-    chosen = disclosure_for(meta)  # 依快照配方選必要揭露（舊快照＝v1）
     try:
-        row = snapshot.row(block["stock_id"])
+        ranked_row = snapshot.row(block["stock_id"])
     except Exception as exc:  # noqa: BLE001
         return _unavailable(block, source, "preopen_read_error", type(exc).__name__ + ": " + str(exc), meta=meta)
-    if row is None:
+    if ranked_row is None:
         return _unavailable(block, source, "preopen_stock_not_in_snapshot",
                             f"stock {block['stock_id']} not in snapshot {meta.get('run_id')}", meta=meta)
-    row = {key: _clean(row.get(key)) for key in _ROW_KEYS}
+    row = {key: _clean(ranked_row.get(key)) for key in _ROW_KEYS}
+    # Keep the published snapshot evidence separate from the derived report ranks.
+    source_row = dict(row, rank=_clean(ranked_row["source_rank"]),
+                      rank_tradable=_clean(ranked_row["source_rank_tradable"]))
     if block["market"] and str(row.get("market") or "").upper() != block["market"]:
         return _unavailable(block, source, "preopen_market_mismatch",
                             f"snapshot market {row.get('market')} != {block['market']}", meta=meta)
     p_up, exp_ret = _finite(row.get("p_up")), _finite(row.get("exp_ret"))
     if (p_up is None or not 0 <= p_up <= 1 or exp_ret is None or signal is None
-            or _day(row.get("signal_date")) != signal or declared_target is None or declared_target <= signal
+            or _day(row.get("signal_date")) != signal or declared_target is None
             or _day(row.get("target_date")) != declared_target):
         return _unavailable(block, source, "preopen_row_invalid",
                             f"p_up={row.get('p_up')} exp_ret={row.get('exp_ret')} signal_date={row.get('signal_date')}",
                             meta=meta)
+    target, base_target = declared_target, _day(base_target_date)
+    date_reason = None
+    if signal < expected:
+        date_reason = "preopen_stale"
+    elif target <= expected:
+        date_reason = "preopen_target_expired"
+    elif base_target is None and str(base_target_date if base_target_date is not None else "").strip():
+        date_reason = "preopen_base_target_invalid"
+    elif base_target is None and consumer == "single_selected":
+        date_reason = "preopen_base_target_missing"
+    elif base_target is not None and target != base_target:
+        date_reason = "preopen_target_mismatch"
+    if date_reason:
+        return _date_unavailable(block, source, date_reason, signal=signal, target=target, base_target=base_target,
+                                 meta=meta, row=source_row)
+
+    meta_summary = {key: _clean(meta.get(key)) for key in _META_KEYS if key in meta}
+    chosen = disclosure_for(meta)  # 依快照配方選必要揭露（舊快照＝v1）
     frame = snapshot.frame
     rank = _finite(row.get("rank"))
     rank_tradable = _finite(row.get("rank_tradable"))
     tradable = bool(row.get("tradable"))
-    target = _day(row.get("target_date") or meta.get("target_date"))
-    base_target = _day(base_target_date)
-    target_note = ("日期提醒：沿用開盤前版原目標日 " + cd.display_day(target) +
-                   "；本報告日曆目標日 " + cd.display_day(base_target) + "，預測日期與數值維持原值。"
-                   if base_target is not None and target != base_target else None)
     us = meta.get("us_overnight") if isinstance(meta.get("us_overnight"), dict) else {}
     gate = meta.get("gate_us_up")
+    disclosure_rows = []
+    for label, detail in chosen["rows"]:
+        if chosen["known"] and label in {"可交易 Top10 命中率", "可交易 Top10 預估誤差", "交易提醒"}:
+            detail = "舊的機率→漲幅排序（未比獲利）：" + detail
+        disclosure_rows.append([label, detail])
+    disclosure_rows.extend([
+        ["排名依據", meta["ranking_rule"] + "本榜未另回測。"],
+        ["獲利口徑", reader.REPORT_PROFIT_NOTE],
+    ])
     block.update(
         status="used", display_source="preopen", reason=None, notice=None,
         p_up=p_up, exp_ret=exp_ret, p_up_raw=_finite(row.get("p_up_raw")), exp_ret_raw=_finite(row.get("exp_ret_raw")),
+        ranking_policy=meta["ranking_policy"], row_rank_source="snapshot",
+        expected_profit_per_lot=_finite(ranked_row["expected_profit_per_lot"]),
+        profit_basis=meta["profit_basis"], profit_shares=meta["profit_shares"],
+        profit_costs_included=meta["profit_costs_included"], profit_note=reader.REPORT_PROFIT_NOTE,
         rank=int(rank) if rank is not None else None,
         rank_tradable=int(rank_tradable) if tradable and rank_tradable is not None else None,
         tradable=tradable, universe_rows=int(len(frame)), tradable_rows=int(frame["tradable"].sum()),
         in_tradable_top10=bool(tradable and rank_tradable is not None and rank_tradable <= 10),
-        signal_date=_day(row.get("signal_date")), target_date=target,
+        signal_date=signal, target_date=target,
         base_target_date=base_target,
-        target_date_consistent=None if base_target is None or target is None else base_target == target,
+        target_date_consistent=None if base_target is None else True,
         signal_close=_finite(row.get("signal_close")), feature_coverage=_finite(row.get("feature_coverage")),
         us_overnight_status=us.get("status"), us_overnight_status_zh=US_STATUS_ZH.get(us.get("status"), "美股狀態未知"),
         gate_us_up=gate if isinstance(gate, bool) else None,
-        gate_us_up_zh=_gate_text(gate, bool(target_note or meta.get("snapshot_note_zh"))),
+        gate_us_up_zh=("前一晚美股收漲" if gate is True else
+                       "前一晚美股未收漲" if gate is False else "前一晚美股漲跌未知"),
         fixture=meta.get("fixture") is True,
         chips_note_zh=_chips_note(reader, meta),
         calendar_note_zh=meta.get("calendar_note_zh"), ledger_note_zh=meta.get("ledger_note_zh"),
-        snapshot_note_zh=meta.get("snapshot_note_zh"), target_note_zh=target_note,
-        describe=reader.describe(meta), row=row, meta=meta_summary,
-        disclosure=dict(chosen["facts"]), disclosure_rows=[list(item) for item in chosen["rows"]],
+        snapshot_note_zh=meta.get("snapshot_note_zh"), target_note_zh=None,
+        describe=reader.describe(meta), row=source_row, meta=meta_summary,
+        disclosure=dict(chosen["facts"]), disclosure_rows=disclosure_rows,
     )
     return _clean(block)
 
@@ -374,14 +411,25 @@ def _chips_note(reader, meta):
     return str(note) if isinstance(note, str) and note.strip() else None
 
 
+def profit_per_lot_text(block):
+    """Format the sealed profit amount; older reports have no row for this value."""
+    if block.get("ranking_policy") != REPORT_RANKING_POLICY or "expected_profit_per_lot" not in block:
+        return None
+    amount = _finite(block["expected_profit_per_lot"])
+    return "未提供" if amount is None else f"{amount:+,.2f}"
+
+
 def display_lines(block):
     """主控台一行說明（不含「｜」與 PDF／JSON 前綴，不干擾 Bot 的路徑解析）。"""
     if not isinstance(block, dict):
         return []
     if block.get("status") == "used":
+        profit = profit_per_lot_text(block)
+        profit_summary = "" if profit is None else f"，{PROFIT_PER_LOT_LABEL} {profit}"
         return [f"H1 來源：開盤前版（訊號日 {cd.display_day(block.get('signal_date'), empty='未知')}，"
                 f"目標日 {cd.display_day(block.get('target_date'), empty='未知')}，"
-                f"上漲機率 {100 * float(block['p_up']):.2f}%，預估收盤報酬 {100 * float(block['exp_ret']):+.2f}%）"]
+                f"上漲機率 {100 * float(block['p_up']):.2f}%，"
+                f"預估收盤報酬 {100 * float(block['exp_ret']):+.2f}%{profit_summary}）"]
     line = "H1 來源：" + str(block.get("notice") or "C0 基準")
     reason_zh = block.get("reason_zh")
     return [line + f"。原因：{reason_zh}" if reason_zh else line]
@@ -401,8 +449,7 @@ def model_name_text(block):
 
 
 def us_overnight_text(block):
-    """報告「前一晚美股」一格：漲跌（建議日；較舊快照或目標日不同時註明以快照目標日計）；收盤已納入（ok）是常態不另寫，
-    休市、缺漏等狀態照列。"""
+    """報告「前一晚美股」一格：顯示封存的漲跌說明；收盤已納入（ok）是常態不另寫，休市、缺漏等狀態照列。"""
     gate = str(block.get("gate_us_up_zh") or "前一晚美股漲跌未知")
     if block.get("us_overnight_status") == "ok":
         return gate
@@ -416,10 +463,13 @@ def describe_notes(block):
     模型雜湊對讀者沒有判讀價值，只在顯示時略過；區塊封存的 describe 原文不變。
     """
     status = str(block.get("us_overnight_status_zh") or "")
+    shown_gate = ""
+    if block.get("ranking_policy"):
+        shown_gate = str(block.get("gate_us_up_zh") or "").removeprefix("前一晚")
     notes = []
     for part in str(block.get("describe") or "").split("｜"):
         part = part.strip()
-        if (part in (block.get("model_label"), MODEL_LABEL_FALLBACK) or part in _GATE_TEXTS
+        if (part in (block.get("model_label"), MODEL_LABEL_FALLBACK) or part in _GATE_TEXTS or part == shown_gate
                 or re.fullmatch(r"訊號日 \S+ → 目標日 \S+|模型\s*[0-9A-Fa-f]*", part)):
             continue
         if status and part.startswith(status):  # 美股狀態已在「前一晚美股」列；只留其後的補充（例如最新日期）
@@ -438,9 +488,12 @@ def attach_selected_h1(payload, *, source=None, root=None):
     """
     import stock_daily_selected_deployment as selected
 
+    base_target = payload.get("target_session_date")
+    if "target_session_date" not in payload and isinstance(payload.get("prediction"), dict):
+        base_target = payload["prediction"].get("target_session_date")
     block = build_h1_block(payload.get("stock") or {}, payload.get("asof"), source=source, root=root,
                            base_label=SELECTED_BASE_LABEL, consumer="single_selected",
-                           base_target_date=payload.get("target_session_date"))
+                           base_target_date=base_target)
     payload["preopen_h1"] = block
     payload["runtime_payload_sha256"] = selected._digest(
         {key: value for key, value in payload.items() if key != "runtime_payload_sha256"})

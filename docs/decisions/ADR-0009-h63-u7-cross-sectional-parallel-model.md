@@ -81,6 +81,8 @@
 
 - 立即（免重啟）：config\display.json 設為 {"mode": "off"}，H63 只顯示「已暫停」；設為 {"mode": "legacy"}，報告回到改版前（顯示 expanded_linear）。
 - 模型：stock_h63_xs.py rollback --to <前一版 sha> --authorization "<原文>"。例行重擬的 63 個交易日從回復日重新起算；現行指標或模型檔損壞時也可回復到完好的前一版。
+  回復後，最新快照仍屬於原模型，單股 H63 只顯示原因、不顯示數字；再執行一次 stock_h63_xs.py predict（或等下一次每日執行）就會恢復。
+  回復到的模型若已有同一資料日的紀錄（例如當天已跑過每日流程，之後才手動重擬並回復），predict 只回報 already_recorded，要到下一個資料日才會恢復。
 - 程式：依 deploy\<UTC>\batch.json 以 before 副本還原（核對 SHA），再重啟 Bot；新檔移到 _retired（不刪除）。
 - 排程：REMOVE_H63_XS_SCHEDULE.ps1 -Remove -ConfirmRemove。
 - 資料根與帳本保留，不刪除。

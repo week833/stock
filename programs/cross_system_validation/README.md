@@ -74,11 +74,11 @@ manifest/payload 一致、ETF／非普通股排除、預測有效性、registry 
    `MIX Telegram Report 08-00`。先驗證
    `D:\stock\programs\telegram_report_delivery\MIX_WEEKDAY_0800_TASK_DEFINITION.json`
    （與 `INSTALL/SHOW_MIX_WEEKDAY_0800_TASK.ps1` 相同契約）。未註冊 →
-   `warning` + `schedule_not_registered`（註冊另行處理）；已註冊 → 以匯出的
+   `warning` + `schedule_not_registered`（07:40 MIX 工作直接傳送 Telegram 時不需要它，不必再註冊）；已註冊 → 以匯出的
    task XML 比對 action／arguments／working directory、平日 08:00 週觸發、
    `PT0S`、`IgnoreNew`、`StartWhenAvailable`、電池與閒置設定（規則同
    `INSTALL_MIX_WEEKDAY_0800_TASK.ps1 -Verify`），不一致才擋；已註冊但停用 →
-   `warning` + `schedule_registered_but_disabled`（不算通過、不擋）。定義檔逐欄
+   `warning` + `schedule_registered_but_disabled`（不算通過、不擋；與定義的差異列在 `mismatches`）。定義檔逐欄
    比對 `INSTALL_MIX_WEEKDAY_0800_TASK.ps1` 的 `Assert-Definition`（全部欄位與值，
    含 publication_contract，以及拒絕舊欄 `stale_or_integrity_failure_action`、
    `requires_feedback_publication_receipt`）；規則表是 `MIX_TASK_DEFINITION_RULES`，
@@ -87,16 +87,21 @@ manifest/payload 一致、ETF／非普通股排除、預測有效性、registry 
    `warning`（`schedule_owner_not_current_user`／`schedule_owner_sid_unverified`）；
    只有設定固定 principal（`MIX_TASK_FIXED_PRINCIPAL_SID`）時不一致才擋。查詢失敗擋
    （`schedule_query_unavailable`）。
-3. `mix_analysis_report`：只讀 `reports\LATEST_C0_RUN.json`
+3. `mix_analysis_report`：只讀 `D:\TWStockData\report\MIX\LATEST_C0_RUN.json`
    （`mix-stock-daily-c0-current-report-v1`）→ `c0\<run_id>\manifest.json` →
-   payload/html/input_sources/xlsx 的 exact path/size/SHA-256。已退役的
+   payload/html/input_sources/xlsx 的 exact path/size/SHA-256。搬移前的報告在 ref 記錄舊位置
+   `D:\TWStockData\program_data\mix\reports\c0\<run_id>` 時，仍依同一 run、同一檔名核對。
+   使用開盤前 A（`selected_surface`）的報告必須同時帶 `h1_selected_forecast` 與
+   `h1_selected_lineage`，缺一即擋。已退役的
    `LATEST_PRODUCTION_RUN.json`／`LATEST_REPORT_RUN.json` 不讀，也不作備援。
 4. `mix_mitake_persistence`：C0（`core_daily.py`）不做三竹同步，固定
    `not_applicable` + `mitake_not_applicable_c0`，不讀舊 v2 三竹證據，也不視為
    通過或阻擋。
-5. `single_stock_analysis_report`：個股分析是按需執行，`tw_single_stock_c0.py`
-   只輸出 `D:\TWStockData\program_data\dstock_single\reports\c0\c0_<代號>_h<H>_<時間>.json/.pdf`，
-   沒有 latest pointer；因此驗證此固定目錄內全部符合檔名的報告：schema
+5. `single_stock_analysis_report`：個股分析是按需執行，`tw_single_stock_c0.py` 的 C0 路徑
+   輸出 `D:\TWStockData\report\個股分析\c0\c0_<代號>_h<H>_<時間>.json/.pdf`，
+   沒有 latest pointer（單股選定模型啟用時改寫在 `single_stock_<代號>_H<H>_<32 位十六進位>`
+   資料夾，本項不檢查這些資料夾，通過或 `single_c0_no_report_yet` 都不代表它們已核對）；因此驗證此固定目錄內全部符合檔名的報告（封存的 output 路徑若是搬移前的
+   `D:\TWStockData\program_data\dstock_single\reports\c0`，同檔名仍接受）：schema
    `single-stock-daily-c0-estimate-v1`、profile、H1/H63、output 路徑、
    `estimate_binding_sha256` seal、PDF size/SHA-256、有估計值時本股必須是已驗證
    普通股。正式附件契約同 `stock_daily_contract.validate_c0_estimate`／Bot 的
@@ -104,7 +109,7 @@ manifest/payload 一致、ETF／非普通股排除、預測有效性、registry 
    `daily_estimate_effect_unknown` 或 `c0_no_estimate_data_time_only`、
    `source_mode=published`、target_definition、`qa_override=false`、不得宣稱
    歷史 PIT／成分／除權息已驗證或效益已知；估計類報告必須帶估計值（不能藉由
-   缺值略過 ETF 檢查），無估計類報告不得帶估計值。沒有任何報告 → `warning`
+   缺值略過 ETF 檢查），無估計類報告的上漲機率與預估報酬必須是空值。沒有任何報告 → `warning`
    `single_c0_no_report_yet`。
 6. `telegram_service_publication`：command Bot 的 disk source SHA、owner、
    heartbeat（同 PID、狀態、180 秒內）＋ MIX 寄送狀態
@@ -203,7 +208,7 @@ manifest/payload 一致、ETF／非普通股排除、預測有效性、registry 
 | `services\scheduler\state\workflow_scheduler_v1\latest_final_receipt.json` | workflow_scheduler | 舊 Central→MIX v1→三竹 workflow；MIX 三竹入口已不存在，現行排程是 Windows Task |
 | MIX v1 三竹 `mix-mitake-remake-close-reopen-v2` | mix_mitake_persistence | C0 不做三竹 |
 | `program_data\dstock_single\reports\latest_report_manifest.json` | single_stock_analysis_report | 舊個股流程（v3 manifest，最後寫入 2026-09-30）；現行 C0 不寫 |
-| `services\telegram\data\telegram_delivery_state.json` | telegram_service_publication | 舊 D-stock 全市場報告傳送（`telegram_report_sender.py` 已只剩憑證工具）；單股 Bot 的寄送紀錄是 `stock_command_bot.delivery.jsonl`，屬按需寄送，不列入驗收 |
+| `services\telegram\data\telegram_delivery_state.json` | telegram_service_publication | 舊 D-stock 全市場報告傳送（`telegram_report_sender.py` 已只剩憑證工具）；單股 Bot 的寄送紀錄是各報告 PDF 旁的 `telegram_delivery.json`，屬按需寄送，不列入驗收 |
 | `services\acceptance\schedule_reconciliation.json` | schedule_reconciliation | 從未有 producer，改為唯讀查詢 |
 
 ## 2026-10-12 移除的死碼

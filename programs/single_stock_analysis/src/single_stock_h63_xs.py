@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import math
 import os
+import re
 
 import date_format as cd  # 面向使用者的日期一律 YYYYMMDD；JSON 機器欄位維持 ISO
 
@@ -26,6 +27,7 @@ DEFAULT_SOURCE = "auto"
 MAX_STALE_WEEKDAYS = 5
 DISPLAY_SOURCE = "u7_xs"
 _BLOCKED_KEYS = ("p", "p_raw", "band", "factors", "rank_eligible", "relative_strength")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class H63XsRequiredError(ValueError):
@@ -165,6 +167,47 @@ def _forward_line(reader, root):
                    "prereg_review_sha256": summary.get("prereg_review_sha256")})
 
 
+def _verified_source_row(snapshot, stock_id, market):
+    """Bind the consumed row to the verified frame, signal day and active model."""
+    import stock_h63_xs_ledger as ledger
+    from stock_h63_xs_reader import H63XsUnavailable
+
+    header = snapshot.header
+    model = header.get("model") or {}
+    model_sha = model.get("model_sha256")
+    if (not isinstance(model_sha, str) or not _SHA256.fullmatch(model_sha)
+            or model_sha != snapshot.model["pointer"]["model_sha256"]):
+        raise H63XsUnavailable("h63xs_model_integrity", "snapshot_model_not_active_or_invalid")
+
+    # The reader's stock-only lookup keeps the last occurrence of a duplicate.
+    frame = snapshot.frame
+    positions = [i for i, sid in enumerate(frame["stock_id"].astype(str)) if sid == stock_id]
+    if not stock_id.strip() or not positions:
+        raise H63XsUnavailable("h63xs_stock_not_in_snapshot", stock_id)
+    if len(positions) != 1:
+        raise H63XsUnavailable("h63xs_row_invalid", "duplicate_stock_id")
+    row = snapshot.row(stock_id)
+    if not isinstance(row, dict) or str(row.get("stock_id") or "") != stock_id:
+        raise H63XsUnavailable("h63xs_row_invalid", "stock_id_mismatch")
+    if not market or not market.strip() or str(row.get("market") or "").upper() != market:
+        raise H63XsUnavailable("h63xs_market_mismatch", f"snapshot {row.get('market')} != {market}")
+
+    try:
+        signal = cd.parse_day(row.get("decision_date"))
+        header_signal = cd.parse_day(header["decision_date"])
+    except (TypeError, ValueError) as exc:
+        raise H63XsUnavailable("h63xs_row_invalid", "signal_date_invalid") from exc
+    if signal != header_signal:
+        raise H63XsUnavailable("h63xs_row_invalid", "signal_date_mismatch")
+
+    # A self-consistent returned row may still differ from the verified parquet.
+    source_sha = ledger.row_sha256(ledger.row_record(frame, positions[0]))
+    row_fields = {key: value for key, value in row.items() if key != "row_sha256"}
+    if row.get("row_sha256") != source_sha or ledger.row_sha256(row_fields) != source_sha:
+        raise H63XsUnavailable("h63xs_snapshot_sha_mismatch", "selected_row")
+    return row, signal.isoformat(), model
+
+
 def build_h63_block(stock, expected_signal_date, *, source=None, root=None):
     """回傳本股的 H63 U7 區塊（status=used／fallback／disabled）；fallback／disabled 不帶任何數字。"""
     source = resolve_source(source, root=root)
@@ -182,25 +225,17 @@ def build_h63_block(stock, expected_signal_date, *, source=None, root=None):
     try:
         block["root"] = str(reader.root_dir(root))
         snapshot = reader.load_latest(root, expected_signal_date=expected)
+        row, signal, model = _verified_source_row(snapshot, block["stock_id"], block["market"])
     except reader.H63XsUnavailable as exc:
         return _unavailable(block, source, exc.reason, exc.reason_zh, exc.detail)
     except Exception as exc:  # noqa: BLE001 - 損壞的快照不可讓報告失敗
         return _unavailable(block, source, "h63xs_unexpected_error", reader.REASON_TEXT_ZH["h63xs_unexpected_error"],
                             type(exc).__name__ + ": " + str(exc))
     header = snapshot.header
-    row = snapshot.row(block["stock_id"])
-    if row is None:
-        return _unavailable(block, source, "h63xs_stock_not_in_snapshot",
-                            reader.REASON_TEXT_ZH["h63xs_stock_not_in_snapshot"], block["stock_id"])
-    if block["market"] and str(row.get("market") or "").upper() != block["market"]:
-        return _unavailable(block, source, "h63xs_market_mismatch", reader.REASON_TEXT_ZH["h63xs_market_mismatch"],
-                            f"snapshot {row.get('market')} != {block['market']}")
     p = _finite(row.get("p"))
     if p is None or not 0 <= p <= 1:
         return _unavailable(block, source, "h63xs_row_invalid", reader.REASON_TEXT_ZH["h63xs_row_invalid"],
                             f"p={row.get('p')}")
-    signal = _day(row.get("decision_date"))
-    model = header.get("model") or {}
     factors = []
     import stock_h63_xs_core as core
     for name in core.FEATURES:

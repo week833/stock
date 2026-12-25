@@ -71,7 +71,9 @@ def validation_case(tmp_path, monkeypatch):
     json_path = pdf_path.with_suffix(".json")
     json_path.write_bytes(report._json_bytes(bundle))
     job = {"schema": "single-stock-selected-runtime-binding-v1", "deployment_binding": binding,
-        "head_sha256": head, "snapshot_fingerprint": payload["snapshot_binding"]["snapshot_fingerprint"]}
+        "head_sha256": head, "snapshot_fingerprint": payload["snapshot_binding"]["snapshot_fingerprint"],
+        # The report carries no preopen_h1 block, so the job pins H1 as an explicit C0 display.
+        selected.OVERLAY_SOURCES_KEY: selected.pin_selected_overlay_sources(h1_source="c0")}
     observed = SimpleNamespace(parses=0, hashes=[], reads=[], identities=0, scopes=[], documents=[],
         inferences=[], bindings=[], receipts=[], bypass_reuse=False, fail_inference=False,
         change_prediction=False)

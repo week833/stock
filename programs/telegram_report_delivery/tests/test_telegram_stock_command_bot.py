@@ -21,17 +21,18 @@ import telegram_stock_command_bot as bot
 
 
 def _job_comparison_fixture(tmp_path, monkeypatch):
-    monkeypatch.setattr(bot, "DSTOCK_SINGLE_ROOT", tmp_path / "dstock_single")
     monkeypatch.setattr(bot, "JOBS_DIR", tmp_path / "dstock_single" / "telegram_jobs")
     bridge = bot.TelegramStockCommandBot._comparison_bridge()
     engine_file = tmp_path / "comparison_fixture_engine.py"
     engine_file.write_text("# isolated fixture identity\n", encoding="utf-8", newline="\n")
     engine = SimpleNamespace(__file__=str(engine_file), CENTRAL_ROOT=tmp_path / "fixture_central",
-                             SCHEMA="stock-report-comparison-v1")
+                             SCHEMA="stock-report-comparison-v1", SINGLE_STOCK_POLICY="single-stock-comparison-v2")
     monkeypatch.setattr(bridge, "_engine", lambda: engine)
     monkeypatch.setitem(bridge._ENGINE_SOURCE_BINDINGS, id(engine),
                         (engine, hashlib.sha256(engine_file.read_bytes()).hexdigest()))
     block = {"schema": engine.SCHEMA, "stock_id": "2330", "signal_date": "2026-08-21",
+             "availability_cutoff": "2026-08-21T23:59:59.999999+08:00",
+             "comparison_policy": engine.SINGLE_STOCK_POLICY, "source_pin_mode": "analysis_pinned_head",
              "source_head_sha256": HEAD_SHA, "source_status": "PARTIAL",
              "metrics": [{"value": None}], "notes": ["部分完成與缺值原樣保留。"]}
     return bridge, block
@@ -572,7 +573,6 @@ def test_run_analysis_mode_uses_preparation_limit_and_legacy_total_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dstock_single = tmp_path / "dstock_single"
-    monkeypatch.setattr(bot, "DSTOCK_SINGLE_ROOT", dstock_single)
     monkeypatch.setattr(bot, "JOBS_DIR", dstock_single / "telegram_jobs")
 
     class FakeClock:
@@ -669,7 +669,6 @@ def test_run_analysis_mode_starts_model_clock_only_at_model_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dstock_single = tmp_path / "dstock_single"
-    monkeypatch.setattr(bot, "DSTOCK_SINGLE_ROOT", dstock_single)
     monkeypatch.setattr(bot, "JOBS_DIR", dstock_single / "telegram_jobs")
 
     class FakeClock:
@@ -761,12 +760,34 @@ def test_run_analysis_mode_starts_model_clock_only_at_model_marker(
     assert progress[2]["model_elapsed_seconds"] == 2
 
 
-def test_runtime_paths_keep_telegram_state_and_logs_and_scope_jobs_to_dstock_single() -> None:
+def test_runtime_paths_keep_telegram_state_and_logs_and_use_relocated_jobs() -> None:
     assert bot.DATA_DIR == Path(r"D:\TWStockData\services\telegram\data")
     assert bot.LOG_DIR == Path(r"D:\TWStockData\services\telegram\logs")
     assert bot.STATE_PATH == bot.DATA_DIR / "stock_command_state.json"
     assert bot.HEARTBEAT_PATH == bot.DATA_DIR / "stock_command_bot.heartbeat.json"
-    assert bot.JOBS_DIR == Path(r"D:\TWStockData\program_data\dstock_single\telegram_jobs")
+    assert bot.JOBS_DIR == Path(r"D:\TWStockData\report\Telegram個股")
+
+
+def test_analysis_jobs_reject_path_traversal_and_job_redirection(tmp_path, monkeypatch):
+    jobs = tmp_path / "report" / "Telegram個股"
+    monkeypatch.setattr(bot, "JOBS_DIR", jobs)
+    output = jobs / "tg-123" / "H1_stamp"
+    assert bot.build_analysis_output_dir("tg-123", bot.MODE_H1, "stamp") == output
+    with pytest.raises(bot.AnalysisProcessError, match="個股工作目錄名稱無效"):
+        bot.build_analysis_output_dir("../other", bot.MODE_H1, "stamp")
+    with pytest.raises(bot.AnalysisProcessError, match="個股工作目錄名稱無效"):
+        bot.build_analysis_output_dir("tg-123", bot.MODE_H1, "stamp/../../other")
+
+    original_resolve = type(output).resolve
+
+    def resolve(path, *args, **kwargs):
+        if path == output:
+            return jobs / "tg-456" / output.name
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(output), "resolve", resolve)
+    with pytest.raises(bot.AnalysisProcessError, match="個股工作目錄含路徑轉址"):
+        bot.build_analysis_output_dir("tg-123", bot.MODE_H1, "stamp")
 
 
 def test_runtime_revision_matches_loaded_source_sha256() -> None:
@@ -1086,12 +1107,11 @@ def test_binding_failure_falls_back_to_the_published_head_and_only_unreadable_he
 
 
 @pytest.mark.parametrize("mode", [bot.MODE_H63, bot.MODE_H1])
-def test_run_analysis_mode_scopes_output_and_report_search_to_dstock_single(
+def test_run_analysis_mode_scopes_output_and_report_search_to_telegram_jobs(
     mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_c0_estimate_validation
 ) -> None:
     dstock_single = tmp_path / "dstock_single"
     jobs_root = dstock_single / "telegram_jobs"
-    monkeypatch.setattr(bot, "DSTOCK_SINGLE_ROOT", dstock_single)
     monkeypatch.setattr(bot, "JOBS_DIR", jobs_root)
     commands: list[list[str]] = []
     messages: list[str] = []
@@ -1255,7 +1275,6 @@ def test_process_job_blocks_upload_only_on_an_integrity_failure_before_upload(
 ) -> None:
     dstock_single = tmp_path / "dstock_single"
     jobs_root = dstock_single / "telegram_jobs"
-    monkeypatch.setattr(bot, "DSTOCK_SINGLE_ROOT", dstock_single)
     monkeypatch.setattr(bot, "JOBS_DIR", jobs_root)
     commands: list[list[str]] = []
     sent_documents: list[tuple[Path, str]] = []
@@ -1463,7 +1482,6 @@ def test_failed_analysis_logs_bounded_safe_summary_from_output_log(
 ) -> None:
     dstock_single = tmp_path / "dstock_single"
     jobs_root = dstock_single / "telegram_jobs"
-    monkeypatch.setattr(bot, "DSTOCK_SINGLE_ROOT", dstock_single)
     monkeypatch.setattr(bot, "JOBS_DIR", jobs_root)
     error_log = "TELEGRAM_BOT_TOKEN=do-not-send\n" + ("x" * 6000) + "\nanalysis failed\n"
     commands: list[list[str]] = []
@@ -1648,7 +1666,6 @@ def test_single_stock_logger_never_opens_disk_or_redirected_service_output(tmp_p
 def test_analysis_temporary_log_cleanup_preserves_reports_and_existing_jobs(tmp_path, monkeypatch, outcome):
     root = tmp_path / "single"
     jobs = root / "telegram_jobs"
-    monkeypatch.setattr(bot, "DSTOCK_SINGLE_ROOT", root)
     monkeypatch.setattr(bot, "JOBS_DIR", jobs)
     monkeypatch.setattr(bot, "resolve_analysis_python", lambda _: TEST_ANALYSIS_PYTHON)
     old_log = jobs / "old-failed-job" / "analysis.log"
@@ -2150,6 +2167,8 @@ def _write_no_estimate_report(output_dir: Path, update=None, *, reseal: bool = T
         "stock_last_price_date": "2026-10-08",
         "no_estimate_reason": "latest_exact_253_market_sessions_incomplete",
         "prediction": None,
+        "prob_up": None,  # tw_single_stock_c0._no_estimate writes both keys, always empty
+        "expected_return": None,
         "data_time": {"analysis_asof": "2026-10-08", "read_at_utc": "2026-10-11T04:25:00+00:00",
                       "head": {"published_at": "2026-10-11T04:25:00+00:00"}},
         "published_snapshot": {

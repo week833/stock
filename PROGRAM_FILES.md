@@ -52,7 +52,8 @@ programs\single_stock_analysis\tools\RUN_SINGLE_STOCK_TOMORROW_OPEN.cmd
 ```
 
 `src` 放分析與資料介面，`tests` 放測試，`tools` 放單股稽核、研究快取與操作工具。
-正式共用行情只讀 `D:\TWStockData\shared_market_data`；個股報告與狀態由
+正式共用行情只讀 `D:\TWStockData\shared_market_data`；個股報告寫入
+`D:\TWStockData\report\個股分析\c0`，快取與狀態由
 `D:\TWStockData\program_data\dstock_single` 管理。
 
 ### `programs\telegram_report_delivery`
@@ -74,7 +75,8 @@ programs\telegram_report_delivery\RUN_TESTS.cmd
 
 ### `programs\shared`
 
-放多套程式共同使用的路徑、中央資料讀取、來源轉接與環境偵測。一般檢查入口為
+放多套程式共同使用的路徑（含報告位置 `mix_report_location.py`、
+`single_stock_report_paths.py`）、中央資料讀取、來源轉接與環境偵測。一般檢查入口為
 `programs\shared\CHECK_ENV.cmd`，Python 尋找器為
 `programs\shared\find_python.cmd`。此資料夾不擁有中央市場資料，也不應自行新增
 另一套全市場下載入口。
@@ -89,18 +91,32 @@ programs\shared\RUN_PREOPEN_DAILY.cmd
 programs\shared\preopen_schedule\INSTALL_PREOPEN_SCHEDULE.ps1
 programs\shared\preopen_schedule\REMOVE_PREOPEN_SCHEDULE.ps1
 programs\shared\preopen_schedule\RUN_CENTRAL_UPDATE.ps1
+programs\shared\preopen_schedule\run_without_console.pyw
 programs\shared\preopen_schedule\PREOPEN_SCHEDULE_DEFINITION.json
 ```
 
 `RUN_PREOPEN_DAILY.cmd` 依序執行 settle、月度 train（未滿 21 個交易日自動跳過）與
 predict。`INSTALL_PREOPEN_SCHEDULE.ps1` 預設只列出計畫，註冊需
 `-Register -ConfirmRegister`；`RUN_CENTRAL_UPDATE.ps1` 只供排程呼叫外部
-`D:\TWStockUpdater` 更新中央資料（`-Mode full` 對所有啟用路由做增量更新：更新器結束碼為 10 表示部分路由完成，視為可接受、不重試；其他非 0 結束碼〔28 除外〕等 30 分鐘重試，最多 3 次。`-Mode global` 只更新國際資料路由，不重試）。
+`D:\TWStockUpdater` 更新中央資料：
+
+- `-Mode full` 對所有啟用路由做增量更新。更新器結束碼 10 表示部分路由完成，視為可接受、
+  不重試；27（本次範圍發布不完整）與 28（等待可用額度）保留原結束碼、不重試。其他非 0
+  結束碼等 30 分鐘重試，最多 3 次；更新器回報已知的本機錯誤時只等 60 秒。估計來不及在
+  330 分鐘內完成時不再重試。
+- `-Mode global` 只更新國際資料路由；失敗時等 60 秒重試 1 次（27、28 同樣不重試），只在
+  仍來得及於排程停止前完成時才重試。
+
+`run_without_console.pyw` 供 Windows 排程以不開視窗的方式執行系統的 `cmd.exe` 或
+`powershell.exe`，並回傳原結束碼；`PREOPEN_SCHEDULE_DEFINITION.json` 沒有引用它。
+07:40 的 MIX 工作定義帶 `-SendTelegram`；舊的 `MIX Telegram Report 08-00` 在定義中註明：
+先確認 07:40 的設定，再停用舊任務，之後不再註冊或啟用。
+
 詳細說明見 `programs\shared\README.md` 與
 `docs\decisions\ADR-0008-stock-daily-preopen-parallel-model.md`。
 
 H63 U7 三個月相對強弱模型（ADR-0009）也位於此資料夾：產製端 `stock_h63_xs.py`
-（supplement-build、train、predict、settle、review、daily、status、rollback）只讀中央
+（supplement-build、supplement-verify、train、predict、settle、review、daily、status、rollback）只讀中央
 資料，寫入 `D:\TWStockData\program_data\stock_h63_xs`；單股只透過唯讀 API
 `stock_h63_xs_reader.py` 取用。每日入口與排程工具為：
 
@@ -118,19 +134,18 @@ programs\shared\h63_xs_schedule\H63_XS_SCHEDULE_DEFINITION.json
 
 ### `programs\shared_data_management`
 
-負責中央共用資料 receipt、owner seal 與路徑完整性驗證。主要入口為：
+負責共用資料路徑驗證，並保留歷史基準與舊版 v1 receipt 的稽核工具。主要入口為：
 
 ```text
 programs\shared_data_management\VERIFY_SHARED_DATA_RECEIPT.cmd
 programs\shared_data_management\VERIFY_SHARED_REFERENCE_DATA.ps1
-programs\shared_data_management\RUN_MIGRATION.cmd
 ```
 
 `VERIFY_SHARED_DATA_RECEIPT.cmd` 只驗證舊版 v1 receipt；Central 目前資料改由
 `programs\cross_system_validation\RUN_ACCEPTANCE_CHECKS.cmd` 驗證。
 
-正式原始資料唯一根目錄是 `D:\TWStockData\shared_market_data`；migration 名稱只
-保留相容性用途時，仍須以目前驗證腳本的實際行為為準，不可當成日常搬移工具。
+正式原始資料唯一根目錄是 `D:\TWStockData\shared_market_data`。`RUN_MIGRATION.cmd` 與
+`MIGRATE_SHARED_REFERENCE_DATA.ps1` 已退役，執行只會回報錯誤並以失敗結束。
 
 ### `programs\environment_setup`
 
@@ -180,8 +195,8 @@ TWNextDayTop10\SETUP_ENV.cmd
 `一鍵次日Top10.cmd` 只轉呼叫 `RUN_TOP10.cmd`；`STOCK_TOOLS.cmd` 的 `N` 也指向
 `RUN_TOP10.cmd`。程式使用自己的 `TWNextDayTop10\.venv`，缺少時入口只提示執行
 `SETUP_ENV.cmd`，不自動安裝，也不替換根 `D:\stock\.venv`。它只推論共用已採納模型，
-不下載資料、不訓練模型；報告產物寫入 `D:\TWStockData\program_data\tw_nextday_top10`，
-Excel 另複製一份到 `TWNextDayTop10\data\reports\<日期>.xlsx` 並由入口開啟；`predict` 另寫入共用 C0 前瞻帳冊
+不下載資料、不訓練模型；報告寫入 `D:\TWStockData\report\次日Top10`：每次執行的 JSON、CSV、
+Excel、HTML 與 manifest 在 `完整報告`，根層的 `<日期>.xlsx` 由入口開啟；`predict` 另寫入共用 C0 前瞻帳冊
 `D:\TWStockData\program_data\stock_daily_c0\state\forward.sqlite3`。
 詳細說明見 `TWNextDayTop10\README.md`。
 
@@ -190,8 +205,14 @@ Excel 另複製一份到 `TWNextDayTop10\data\reports\<日期>.xlsx` 並由入�
 | 位置 | 責任與界線 |
 |---|---|
 | `D:\TWStockData\shared_market_data` | Central owner 管理的共用原始行情與參考資料 |
-| `D:\TWStockData\program_data\dstock_single` | D-stock 個股報告、快取與狀態 |
-| `D:\TWStockData\program_data\tw_nextday_top10` | 次日 Top10 的 JSON、CSV、Excel、HTML 與 manifest |
+| `D:\TWStockData\report\個股分析\c0` | D-stock 個股報告：C0 路徑是 `c0_…` 檔案（PDF、JSON、HTML 歷史比較預覽），選定模型路徑是 `single_stock_…` 資料夾（PDF、JSON） |
+| `D:\TWStockData\report\Telegram個股` | Telegram 個股查詢的工作輸出；`早期` 是唯讀封存 |
+| `D:\TWStockData\report\次日Top10` | 次日 Top10 的 Excel；`完整報告` 放 JSON、CSV、Excel、HTML 與 manifest |
+| `D:\TWStockData\report\MIX` | MIX C0 報告與目前指標 `LATEST_C0_RUN.json` |
+| `D:\TWStockData\report\模型研究\H63` | H63 U7 的檢討文字 `review_zh.txt` |
+| `D:\TWStockData\program_data\dstock_single` | D-stock 個股的快取與狀態 |
+| `D:\TWStockData\program_data\dstock_daily` | 路徑檢查快照、價格歷史快取，以及舊版 D-stock 全市場的模型、報告與狀態 |
+| `D:\TWStockData\program_data\stock_daily_c0` | 共用 C0 的模型指標、研究候選與前瞻帳冊 |
 | `D:\TWStockData\program_data\stock_daily_preopen` | 開盤前版 H1 的模型指標、快照與前瞻帳冊 |
 | `D:\TWStockData\program_data\stock_h63_xs` | H63 U7 的模型指標、價格補充檔、每日快照與前瞻紀錄 |
 | `D:\MIX All` | 全市場分析、正式報告與 MIX 模型流程 |
@@ -203,8 +224,10 @@ Excel 另複製一份到 `TWNextDayTop10\data\reports\<日期>.xlsx` 並由入�
 ## 明確退役項目
 
 - `D:\stock\programs\full_market_analysis`：已退役且不存在；全市場改由 MIX 負責。
-- `D:\stock\programs\daily_analysis_scheduler`：已退役且不存在；現行工作流由
-  `D:\TWStockData\services\workflow_scheduler` 管理。
+- `D:\stock\programs\daily_analysis_scheduler`：已退役且不存在；現行每日流程由
+  Windows 工作排程器執行，定義在 `programs\shared\preopen_schedule` 與
+  `programs\shared\h63_xs_schedule`（H63）。
+  `D:\TWStockData\services\workflow_scheduler` 是舊版 v1 工作流。
 - `programs\shared\UPDATE_GLOBAL_MARKETS.cmd`：已移出現行路徑，不得重新加入選單、
   stable manifest 或排程。
 - `_DELETE_OLD_CONTENT_20260830`：只是歷史隔離區名稱；2026-08-30 live observation
@@ -216,6 +239,6 @@ Excel 另複製一份到 `TWNextDayTop10\data\reports\<日期>.xlsx` 並由入�
 
 ## 正式驗收界線
 
-正式驗收以 `D:\TWStockData\services\acceptance\latest.json`、中央 receipt 與各
-系統 manifest 為準。文件、入口存在或單次 exit code=0 都不足以宣稱已發布；資料不完整、
+正式驗收以 `D:\TWStockData\services\acceptance\latest.json`、中央發布指標
+`D:\TWStockData\shared_market_data\_metadata\stock_data_current.json` 與各系統 manifest 為準。文件、入口存在或單次 exit code=0 都不足以宣稱已發布；資料不完整、
 成品損毀、來源 lineage 漂移或 acceptance 為 `blocked` 時，必須維持未完成狀態。

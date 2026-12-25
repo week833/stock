@@ -43,15 +43,18 @@ programs\shared\finmind_producer.py
 programs\shared\h63_xs_schedule\H63_XS_SCHEDULE_DEFINITION.json
 programs\shared\h63_xs_schedule\INSTALL_H63_XS_SCHEDULE.ps1
 programs\shared\h63_xs_schedule\REMOVE_H63_XS_SCHEDULE.ps1
+programs\shared\mix_report_location.py
 programs\shared\path_contract.py
 programs\shared\preopen_schedule\INSTALL_PREOPEN_SCHEDULE.ps1
 programs\shared\preopen_schedule\PREOPEN_SCHEDULE_DEFINITION.json
 programs\shared\preopen_schedule\REMOVE_PREOPEN_SCHEDULE.ps1
 programs\shared\preopen_schedule\RUN_CENTRAL_UPDATE.ps1
+programs\shared\preopen_schedule\run_without_console.pyw
 programs\shared\price_adj_central_rebuild.py
 programs\shared\price_adj_commit_rebuild.py
 programs\shared\RUN_H63_XS_DAILY.cmd
 programs\shared\RUN_PREOPEN_DAILY.cmd
+programs\shared\single_stock_report_paths.py
 programs\shared\stock_cache_lifecycle.py
 programs\shared\stock_daily_active_evidence.py
 programs\shared\stock_daily_application_scope.py
@@ -64,8 +67,10 @@ programs\shared\stock_daily_contract_adoption.py
 programs\shared\stock_daily_feature_catalog.py
 programs\shared\stock_daily_forward.py
 programs\shared\stock_daily_linear.py
+programs\shared\stock_daily_native_coverage.py
 programs\shared\stock_daily_preopen.py
 programs\shared\stock_daily_preopen_data.py
+programs\shared\stock_daily_preopen_data_v2.py
 programs\shared\stock_daily_preopen_features.py
 programs\shared\stock_daily_preopen_fixture.py
 programs\shared\stock_daily_preopen_reader.py
@@ -79,6 +84,7 @@ programs\shared\stock_h63_xs_data.py
 programs\shared\stock_h63_xs_fixture.py
 programs\shared\stock_h63_xs_ledger.py
 programs\shared\stock_h63_xs_reader.py
+programs\shared\stock_market_daily_reader.py
 programs\shared\stock_report_comparison.py
 programs\shared\stock_report_comparison_full_history.py
 programs\shared\tests\conftest.py
@@ -104,6 +110,7 @@ programs\shared\tests\test_stock_h63_xs_core.py
 programs\shared\tests\test_stock_h63_xs_data.py
 programs\shared\tests\test_stock_h63_xs_ledger.py
 programs\shared\tests\test_stock_h63_xs_reader.py
+programs\shared\tests\test_stock_market_daily_reader.py
 programs\shared\tests\test_stock_report_comparison.py
 programs\shared\tests\test_stock_report_comparison_full_history.py
 programs\shared\tests\_retired\test_central_migration_contract.py

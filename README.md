@@ -39,26 +39,29 @@ D:\stock\programs\STOCK_TOOLS.cmd
   全市場分析入口。
 - `programs\single_stock_analysis` 只負責個股 H1（下一交易日收盤估計，預設顯示
   開盤前版，C0 備援）與 H63（U7 三個月相對強弱）報告，報告寫入
+  `D:\TWStockData\report\個股分析\c0`；快取與狀態仍在
   `D:\TWStockData\program_data\dstock_single`。
 - `TWNextDayTop10` 產生次日 Top10 報告（H1：調整後收盤到同市場下一交易日收盤的
   方向與報酬），只推論共用已採納模型，不下載資料、不訓練模型；使用自己的
-  `TWNextDayTop10\.venv`（由 `SETUP_ENV.cmd` 明確建立），報告產物寫入
-  `D:\TWStockData\program_data\tw_nextday_top10`（Excel 另複製一份到
-  `TWNextDayTop10\data\reports\<日期>.xlsx` 並開啟），另寫入共用 C0 前瞻帳冊
+  `TWNextDayTop10\.venv`（由 `SETUP_ENV.cmd` 明確建立），報告寫入
+  `D:\TWStockData\report\次日Top10`（根層的 `<日期>.xlsx` 由入口開啟，JSON、CSV、
+  Excel、HTML 與 manifest 在 `完整報告`），另寫入共用 C0 前瞻帳冊
   `D:\TWStockData\program_data\stock_daily_c0\state\forward.sqlite3`。
 - `programs\shared\stock_daily_preopen*.py` 是開盤前版 H1 模型（ADR-0008，與 C0
   並行），每日由 `programs\shared\RUN_PREOPEN_DAILY.cmd` 寫入
   `D:\TWStockData\program_data\stock_daily_preopen`；消費端只透過
-  `stock_daily_preopen_reader.py` 唯讀取用。單股與 Top10 遇到較舊但可用的快照會
-  沿用並註記，快照不可用時才回退 C0 並標示原因。排程定義在
-  `programs\shared\preopen_schedule`。
+  `stock_daily_preopen_reader.py` 唯讀取用。快照較舊時照常產生報告：Top10 沿用並
+  註記，單股改用 C0、舊快照只列為歷史查核；快照不可用時兩者都回退 C0 並標示原因。
+  排程定義在 `programs\shared\preopen_schedule`。
 - `programs\shared\stock_h63_xs*.py` 是 H63 U7 三個月相對強弱模型（ADR-0009），
   由每日入口 `programs\shared\RUN_H63_XS_DAILY.cmd` 寫入
   `D:\TWStockData\program_data\stock_h63_xs`；單股只透過
   `stock_h63_xs_reader.py` 唯讀取用，快照不可用或落後超過 5 個平日時只顯示原因、
   不顯示數字。排程定義在 `programs\shared\h63_xs_schedule`，註冊需
   `-Register -ConfirmRegister`。
-- `programs\telegram_report_delivery` 只傳送已驗證的既有報告，不改寫分析結果。
+- `programs\telegram_report_delivery`：MIX 傳送只寄已驗證的既有報告；個股 Bot 依查詢執行
+  單股分析，驗證後才傳送 PDF，兩者都不改寫分析結果。個股查詢的工作輸出在
+  `D:\TWStockData\report\Telegram個股`。
 - `programs\environment_setup` 管理根目錄 Python 環境與 Windows 使用者環境變數；
   `sources` 只保存外部研究來源的分類說明，現行工具不 clone 或更新
   `D:\stock\GitHub\repos`。`D:\stock\GitHub`、`D:\stock\GPTlogic` 只作研究或

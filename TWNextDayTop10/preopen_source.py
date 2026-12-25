@@ -12,7 +12,6 @@ import importlib.util
 import math
 import os
 from pathlib import Path
-import re
 import sys
 
 import numpy as np
@@ -26,7 +25,11 @@ MODEL_SOURCES = ("auto", "preopen", "c0")
 MODEL_SOURCE_ENV = "TOP10_MODEL_SOURCE"
 PREOPEN_ROOT_ENV = "STOCK_DAILY_PREOPEN_ROOT"
 PREOPEN_RANKING_STATUS = "preopen_model_ranking"
-PREOPEN_RANKING_POLICY = "preopen_tradable_top10_p_up_then_exp_ret"
+RETURN_RANKING_POLICY = "expected_return_desc_v1"
+REPORT_RANKING_POLICY = "probability_return_profit_desc_v1"
+REPORT_VIEW_POLICIES = (RETURN_RANKING_POLICY, REPORT_RANKING_POLICY)
+REPORT_PROFIT_NOTE = "每張以 1,000 股計，按資料日未還原收盤價與預估漲幅估算，未扣手續費與稅。"
+C0_PROFIT_MISSING_NOTE = "C0 缺少資料日未還原收盤價，獲利未提供。"
 PREOPEN_RANKING_NOTE = "可交易母體依收漲機率→預估報酬排序取前十；命中率指收盤報價方向，不代表交易獲利"
 PREOPEN_DIRECTION_KIND = "preopen_hgb_classifier_calibrated"
 PREOPEN_RETURN_KIND = "preopen_hgb_regressor_calibrated"
@@ -93,11 +96,6 @@ RECIPE_DISCLOSURES = {
                 "trading_effect": "開盤買進 Top10 保留期平均約為零（約 +0.01%／日）"},
 }
 TRADING_EFFECT_UNKNOWN = "開盤買進 Top10 保留期報酬未知（配方未知）"
-# 沿用較舊快照，或快照目標日與本報告日曆不同：美股漲跌屬於快照自己的目標日，本次不判定建議日（各配方共用）。
-GATE_OTHER_DAY = {
-    True: ("snapshot_target_only", "本次不判定建議日：前一晚美股收漲（以快照目標日計）"),
-    False: ("snapshot_target_only", "本次不判定建議日：前一晚美股未收漲（以快照目標日計）"),
-}
 RECIPE_NAME_SHOWN_MAX = 80
 REASON_TEXT = {
     "model_source_forced_c0": "依設定強制使用 C0（model source = c0），未讀取開盤前版",
@@ -181,20 +179,39 @@ def disclosure_entry(meta=None):
 def disclosure_record(meta=None):
     """報告的 model_disclosure：title／lines／source 同前，另帶 recipe、recipe_entry 與 trading_effect（報告端共用片語）。"""
     entry = disclosure_entry(meta)
-    return {"title": DISCLOSURE_TITLE, "lines": list(entry["lines"]), "source": entry["source"],
-            "recipe": entry["recipe"], "recipe_entry": entry["entry"], "trading_effect": entry["trading_effect"]}
+    lines = list(entry["lines"])
+    trading_effect = entry["trading_effect"]
+    policy = (meta or {}).get("ranking_policy")
+    if policy == REPORT_RANKING_POLICY:
+        scope = ("下列 Top10 歷史數字依上漲機率、預估漲幅排序，未以獲利破同分。"
+                 if entry["entry"] != RECIPE_UNKNOWN else "")
+        lines.insert(2, scope + "本報告加入獲利破同分後的 Top10 尚未另行回測。")
+        trading_effect = "開盤買進本報告 Top10 的交易效益尚未驗證"
+    elif policy == RETURN_RANKING_POLICY:
+        lines.insert(2, "下列 Top10 歷史數字適用於舊的上漲機率排序。本報告的預估漲幅%排名與交易效益尚未驗證。"
+                     if entry["entry"] != RECIPE_UNKNOWN else "本報告的預估漲幅%排名與交易效益尚未驗證。")
+        trading_effect = "開盤買進依預估漲幅%排序的 Top10，交易效益尚未驗證"
+    return {"title": DISCLOSURE_TITLE, "lines": lines, "source": entry["source"],
+            "recipe": entry["recipe"], "recipe_entry": entry["entry"], "trading_effect": trading_effect}
 
 
 def gate_record(gate_us_up, meta=None, *, other_day=False):
     """前一晚美股閘門；狀態碼不因配方改變，文字依快照配方（meta 省略時為 v1 原文）。
 
-    other_day：快照較舊或目標日不同（PreopenChoice.gate_is_for_another_day）時不判定建議日。
+    other_day：快照較舊或目標日不同（PreopenChoice.gate_is_for_another_day）時，註明漲跌以快照目標日計。
     """
     value = gate_us_up if gate_us_up in (True, False) else None
+    if (meta or {}).get("ranking_policy") in REPORT_VIEW_POLICIES:
+        code, label = {
+            True: ("us_up", "前一晚美股收漲"),
+            False: ("us_not_up", "前一晚美股未收漲"),
+            None: ("unknown", "前一晚美股漲跌未知"),
+        }[value]
+        if other_day and value is not None:
+            label += "（以快照目標日計）"
+        return {"gate_us_up": value, "code": code, "label": label, "recommended": None}
     code, label = disclosure_entry(meta)["gate"][value]
-    if other_day and value is not None:
-        code, label = GATE_OTHER_DAY[value]
-    return {"gate_us_up": value, "code": code, "label": label, "recommended": code == "recommended_day"}
+    return {"gate_us_up": value, "code": code, "label": label, "recommended": value is True}
 
 
 # ---------------------------------------------------------------- reader loading
@@ -315,7 +332,8 @@ class PreopenChoice:
         keep = ("run_id", "model_sha256", "snapshot_sha256", "model_id", "signal_date", "target_date",
                 "target_date_source", "snapshot", "snapshot_schema", "schema", "rows", "created_at",
                 "us_overnight", "gate_us_up", "central_head_sha256", "fixture", "recipe",
-                "calendar_note_zh", "ledger_note_zh", "snapshot_note_zh", "snapshot_freshness")
+                "calendar_note_zh", "ledger_note_zh", "snapshot_note_zh", "snapshot_freshness",
+                "ranking_policy", "ranking_rule", "profit_basis", "profit_shares", "profit_costs_included")
         result = {key: meta.get(key) for key in keep if key in meta}
         result.update(describe=self.describe_text, target_note_zh=self.target_note_zh,
                       analysis_asof=self.expected_signal_date, root=self.root, parquet_engine=self.engine,
@@ -324,18 +342,10 @@ class PreopenChoice:
                       model_label=_reader_label())
         return result
 
-    def console_describe(self):
-        """主控台用的快照說明：不判定建議日時，「建議日／非建議日」改寫成與報告相同的閘門文字（原文仍留在報告資料）。"""
-        text = str(self.describe_text)
-        if self.gate_is_for_another_day:
-            label = gate_record(self.snapshot.meta.get("gate_us_up"), self.snapshot.meta, other_day=True)["label"]
-            text = re.sub(r"美股(?:收漲（建議日）|未收漲（非建議日）)(?=；|｜|$)", lambda _: label, text, count=1)
-        return text
-
-    def note(self, *, console=False):
-        """報告醒目位置的一行說明；console=True 為主控台顯示的版本。"""
+    def note(self):
+        """報告醒目位置的一行說明。"""
         if self.active:
-            return "H1 模型來源：開盤前版（C0 保留為備援）｜" + (self.console_describe() if console else str(self.describe_text))
+            return "H1 模型來源：開盤前版（C0 保留為備援）｜" + str(self.describe_text)
         if self.status == "not_requested":
             return "H1 模型來源：C0（" + reason_text(self.reason) + "）"
         return ("開盤前版不可用（" + str(self.reason) + "：" + reason_text(self.reason) +
@@ -378,6 +388,7 @@ def choose(requested, origin, expected_signal_date, *, root=None, reader_path=No
             _use_engine(reader, engine)
             snapshot = reader.load_latest(root=root, expected_signal_date=expected)
         validate_snapshot(reader, snapshot)
+        snapshot = reader.with_report_ranks(snapshot)
         if snapshot.frame.attrs.get("snapshot_read_format") == "csv":
             engine = None
     except reader.PreopenUnavailable as exc:
@@ -444,17 +455,19 @@ def confirm_target(choice, c0_target):
 def build_view(snapshot, c0_predictions, universe, c0_coverage, *, engine_id):
     """開盤前版的展示列與覆蓋表。
 
-    順序：可交易母體依 p_up→exp_ret（同分再依市場、代碼）前 10 名，其餘股票依同排序列在後面。
+    依快照的報表規則排列，現行依機率、漲幅、獲利排序，可交易 Top10 由報告端另取。
     每列保留 C0 數值作為追溯；快照外可用 C0 列另附於末尾，不參與開盤前 Top10。
     """
     meta, frame = snapshot.meta, snapshot.frame.copy()
     frame["stock_id"] = frame["stock_id"].astype(str)
     frame["market"] = frame["market"].astype(str).str.upper()
-    top = snapshot.top(TOP_N)
-    top_keys = list(zip(top["market"].astype(str).str.upper(), top["stock_id"].astype(str)))
-    frame_keys = pd.MultiIndex.from_frame(frame[["market", "stock_id"]])
-    rest = frame.loc[~frame_keys.isin(top_keys)].sort_values(_SORT_KEYS, ascending=_SORT_ASCENDING, kind="mergesort")
-    ordered = pd.concat([frame.set_index(["market", "stock_id"]).loc[top_keys].reset_index(), rest], ignore_index=True)
+    ordered = frame
+    if meta.get("ranking_policy") not in REPORT_VIEW_POLICIES:
+        top = snapshot.top(TOP_N)
+        top_keys = list(zip(top["market"].astype(str).str.upper(), top["stock_id"].astype(str)))
+        frame_keys = pd.MultiIndex.from_frame(frame[["market", "stock_id"]])
+        rest = frame.loc[~frame_keys.isin(top_keys)].sort_values(_SORT_KEYS, ascending=_SORT_ASCENDING, kind="mergesort")
+        ordered = pd.concat([frame.set_index(["market", "stock_id"]).loc[top_keys].reset_index(), rest], ignore_index=True)
     names, c0_markets = {}, {}
     for row in universe.itertuples():
         key = (str(row.market).upper(), str(row.stock_id))
@@ -482,10 +495,13 @@ def build_view(snapshot, c0_predictions, universe, c0_coverage, *, engine_id):
             "stock_last_price_date": row.get("stock_last_price_date"),
             "target_session_date": str(row.get("target_date") or meta["target_date"])[:10],
             "probability": float(row["p_up"]), "expected_return": float(row["exp_ret"]),
+            "expected_profit_per_lot": _float(row.get("expected_profit_per_lot")),
             "probability_raw": _float(row.get("p_up_raw")), "expected_return_raw": _float(row.get("exp_ret_raw")),
             "tradable": _tradable(row["tradable"]),
             "rank_tradable": int(rank_tradable) if _finite(rank_tradable) else None,
             "preopen_rank": int(row["rank"]) if _finite(row.get("rank")) else None,
+            "source_rank": int(row["source_rank"]) if _finite(row.get("source_rank")) else None,
+            "source_rank_tradable": int(row["source_rank_tradable"]) if _finite(row.get("source_rank_tradable")) else None,
             "preopen_display_rank": index,
             "signal_close": _float(row.get("signal_close")), "adj_close": _float(row.get("adj_close")),
             "amt20": _float(row.get("amt20")), "feature_coverage": _float(row.get("feature_coverage")),
@@ -511,6 +527,7 @@ def build_view(snapshot, c0_predictions, universe, c0_coverage, *, engine_id):
             "in_preopen_snapshot": False, "in_c0_universe": key in names, "c0_market": key[0],
             "tradable": None, "rank_tradable": None, "preopen_rank": None,
             "preopen_display_rank": len(records) + 1,
+            "expected_profit_per_lot": None,
             "c0_probability": probability, "c0_expected_return": expected_return,
             "c0_prediction_status": c0.get("prediction_status", "predicted")})
     predictions = pd.DataFrame.from_records(records)
@@ -589,7 +606,7 @@ def check_summary(requested, origin, expected_signal_date, *, root=None):
                    gate=gate_record(choice.snapshot.meta.get("gate_us_up"), choice.snapshot.meta,
                                     other_day=choice.gate_is_for_another_day) if choice.active else None)
     if choice.active:
-        line = "開盤前版快照可用：" + choice.console_describe()
+        line = "開盤前版快照可用：" + str(choice.describe_text)
         if requested == "c0":
             line += "（目前 model source = c0，執行時仍強制使用 C0）"
     else:

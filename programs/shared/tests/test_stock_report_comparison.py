@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import sys
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -319,6 +320,68 @@ def test_cache_returns_defensive_nested_blocks_for_hits_and_partial_misses(tmp_p
     assert repeated == expected
     repeated["3028"]["metrics"].clear()
     assert comparison.build_comparisons(["2330", "3028"], "20261016", central_root=root, head_sha=head) == expected
+
+
+def test_single_stock_cutoff_and_tdcc_are_opt_in_without_cross_work_cache(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "single_stock_analysis" / "src"))
+    from stock_report_analysis import report_availability_cutoff, report_publication_evidence
+
+    data = {
+        "finmind_month_revenue": [
+            revenue(2026, 8, 80, announcement_time="2026-10-16T06:00:00Z"),
+            revenue(2026, 9, 999, published_at_utc="2026-10-16T06:00:01Z"),
+        ],
+        "tdcc_share_distribution_raw": [
+            {"證券代號": "2330", "資料日期": "20261016", "持股分級": str(level), "占集保庫存數比例%": value}
+            for level, value in ((1, 20), (15, 79.9), (16, .1), (17, 100))
+        ],
+    }
+    head = "a" * 64
+    entries = [{"route_id": route, "sha256": str(index) * 64, "status": "COMPLETE"}
+               for index, route in enumerate(data)]
+    reads = []
+
+    def read(root, entry):
+        route = entry["route_id"]
+        reads.append(route)
+        yield from copy.deepcopy(data[route])
+
+    monkeypatch.setattr(comparison, "_head", lambda root, digest: (head, {"datasets": entries}))
+    monkeypatch.setattr(comparison, "_verified_rows", read)
+    monkeypatch.setattr(comparison, "_projection_rows", lambda root, entry, *args: read(root, entry))
+    monkeypatch.setattr(comparison, "_RESULT_CACHE", OrderedDict())
+    options = {"central_root": Path(__file__).resolve().parent, "head_sha": head}
+    legacy = comparison.build_comparisons(["2330"], "20261016", **options)["2330"]
+    assert metric(legacy, "revenue_monthly")["current_value"] == 999
+    assert metric(legacy, "tdcc_17")["項目"] == "集保持股分級 17"
+    assert "comparison_policy" not in legacy
+    legacy_cache = copy.deepcopy(comparison._RESULT_CACHE)
+
+    cutoff = report_availability_cutoff("2026-10-16T14:00:00+08:00")
+    policy = {"single_stock_cutoff": cutoff, "single_stock_clock": report_publication_evidence}
+    opted_in = comparison.build_comparisons(["2330"], "20261016", **options, **policy)["2330"]
+    projected = comparison.build_comparisons(["2330"], "20261016", **options, **policy,
+                                             use_verified_projection=True)["2330"]
+    assert projected == opted_in
+    assert comparison.build_comparisons(["2330"], "20261016", **options, **policy)["2330"] == opted_in
+    assert comparison._RESULT_CACHE == legacy_cache
+    assert all(reads.count(route) == 4 for route in data)
+    assert opted_in["availability_cutoff"] == cutoff.isoformat()
+    assert opted_in["comparison_policy"] == comparison.SINGLE_STOCK_POLICY
+    assert opted_in["historical_publication_verified"] is False
+    monthly = metric(opted_in, "revenue_monthly")
+    assert monthly["current_value"] == 80
+    assert monthly["source_timestamps"]["announcement_time"] == "2026-10-16T06:00:00Z"
+    assert monthly["source_object_sha256"] == entries[0]["sha256"]
+    adjustment, total = (metric(opted_in, f"tdcc_{level}") for level in (16, 17))
+    assert adjustment["tdcc_row_kind"] == "adjustment" and adjustment["current_value"] == .1
+    assert total["tdcc_row_kind"] == "total" and total["current_value"] == 100
+    assert "差異數調整" in adjustment["項目"] and "合計" in total["項目"]
+    assert adjustment["holding_bucket"] is False and total["holding_bucket"] is False
+    assert sum(item["current_value"] for item in opted_in["metrics"] if item.get("holding_bucket")) == pytest.approx(99.9)
+    assert data["tdcc_share_distribution_raw"][-1]["占集保庫存數比例%"] == 100
+    with pytest.raises(ValueError, match="截點"):
+        comparison.build_comparisons(["2330"], "20261017", **options, **policy)
 
 
 @pytest.fixture

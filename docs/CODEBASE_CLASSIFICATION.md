@@ -30,7 +30,7 @@
 | `programs\single_stock_analysis\tests` | `tests` | 個股模型、PIT、報告與來源契約測試 |
 | `programs\telegram_report_delivery` | `delivery`／`runtime` | Bot、MIX 報告傳送、狀態與排程定義 |
 | `programs\telegram_report_delivery\tests` | `tests` | 傳送與服務契約測試 |
-| `TWNextDayTop10` | `analysis`／`reporting`／`runtime` | 次日 Top10；只推論共用已採納模型，不下載、不訓練；報告產物寫入 `D:\TWStockData\program_data\tw_nextday_top10`（Excel 另複製到 `TWNextDayTop10\data\reports\<日期>.xlsx`），另寫入共用 C0 前瞻帳冊 `D:\TWStockData\program_data\stock_daily_c0\state\forward.sqlite3` |
+| `TWNextDayTop10` | `analysis`／`reporting`／`runtime` | 次日 Top10；只推論共用已採納模型，不下載、不訓練；報告寫入 `D:\TWStockData\report\次日Top10`（根層是 `<日期>.xlsx`，其餘在 `完整報告`），另寫入共用 C0 前瞻帳冊 `D:\TWStockData\program_data\stock_daily_c0\state\forward.sqlite3` |
 | `TWNextDayTop10\tests` | `tests` | Top10 讀取完整性、開盤前版模型來源、各市場資料日與報告比較測試 |
 
 個股固定入口為：
@@ -46,7 +46,7 @@ programs\single_stock_analysis\tools\RUN_SINGLE_STOCK_TOMORROW_OPEN.cmd
 `programs` 之外，不登錄於 `STABLE_PROGRAM_PATHS.txt`（清單只登錄 `programs\` 路徑；
 `VERIFY_STABLE_PROGRAM_PATHS.cmd` 的命名與路徑長度規則仍涵蓋它）。
 
-Telegram 只處理既有成品，主要入口為 `RUN_COMMAND_BOT.cmd`、
+MIX 傳送只處理既有成品；個股 Bot 依查詢執行單股分析，驗證後才傳送。主要入口為 `RUN_COMMAND_BOT.cmd`、
 `CHECK_COMMAND_BOT_STATUS.cmd`、`RUN_SEND_LATEST_REPORT.cmd`、
 `RUN_SEND_MIX_REPORT.cmd` 與 `SHOW_MIX_WEEKDAY_0800_TASK.cmd`。
 
@@ -59,7 +59,7 @@ Telegram 只處理既有成品，主要入口為 `RUN_COMMAND_BOT.cmd`、
 | `programs\shared\preopen_schedule` | `runtime` | 開盤前版每日排程定義與註冊／移除工具；註冊需 `-Register -ConfirmRegister`；`RUN_CENTRAL_UPDATE.ps1` 只供排程呼叫外部 `D:\TWStockUpdater` 更新中央資料，中央資料所有權仍屬 `D:\TWStockData` |
 | `programs\shared\stock_h63_xs*.py`、`RUN_H63_XS_DAILY.cmd` | `analysis`／`runtime` | H63 U7 三個月相對強弱模型（ADR-0009）；只讀中央資料，寫入 `D:\TWStockData\program_data\stock_h63_xs`；單股只用 `stock_h63_xs_reader.py` 唯讀取用 |
 | `programs\shared\h63_xs_schedule` | `runtime` | H63 U7 每日排程定義與註冊／移除工具；註冊需 `-Register -ConfirmRegister` |
-| `programs\shared_data_management` | `data`／`governance` | Central receipt、owner seal 與路徑完整性驗證 |
+| `programs\shared_data_management` | `data`／`governance` | 共用資料路徑驗證；歷史基準與舊版 v1 receipt 的稽核工具 |
 | `programs\environment_setup` | `runtime` | Python 與 Windows 環境；`sources` 只保存外部 GitHub 來源分類說明，不下載 |
 | `programs\cross_system_validation` | `governance`／`tests` | 只讀跨系統 acceptance source 與 contract checks |
 | `programs\maintenance` | `runtime`／`governance` | 清理計畫、schema 與受控維護工具 |
@@ -81,8 +81,8 @@ D:\stock\programs\telegram_report_delivery
 
 開盤前版 H1 產製端（`programs\shared\stock_daily_preopen.py`）同樣只讀中央資料，
 寫入 `D:\TWStockData\program_data\stock_daily_preopen`；`TWNextDayTop10`、單股與
-MIX 透過唯讀 reader 取用 H1；Top10 與單股遇到較舊但可用的快照會沿用並註記，快照
-不可用時才回退 C0 並標示原因。H63 U7 產製端（`programs\shared\stock_h63_xs.py`）也只讀
+MIX 透過唯讀 reader 取用 H1。快照較舊時照常產生報告：Top10 沿用並註記，單股改用 C0、
+舊快照只列為歷史查核；快照不可用時都回退 C0 並標示原因。H63 U7 產製端（`programs\shared\stock_h63_xs.py`）也只讀
 中央資料，寫入 `D:\TWStockData\program_data\stock_h63_xs`，只供單股 H63 顯示。
 
 `D:\stock\config\shared_data_paths.json` 只登錄中央資料路徑；不得把根目錄本機
@@ -106,8 +106,10 @@ MIX 透過唯讀 reader 取用 H1；Top10 與單股遇到較舊但可用的快�
 
 - `D:\stock\programs\full_market_analysis` 已退役且不存在；不屬於現行 D-stock 分類，
   全市場責任在 `D:\MIX All`。
-- `D:\stock\programs\daily_analysis_scheduler` 已退役且不存在；現行工作流在
-  `D:\TWStockData\services\workflow_scheduler`。
+- `D:\stock\programs\daily_analysis_scheduler` 已退役且不存在；現行每日流程由
+  Windows 工作排程器執行，定義在 `programs\shared\preopen_schedule` 與
+  `programs\shared\h63_xs_schedule`（H63）。
+  `D:\TWStockData\services\workflow_scheduler` 是舊版 v1 工作流。
 - `programs\shared\UPDATE_GLOBAL_MARKETS.cmd` 已移出現行路徑，不得恢復為共用核心
   或選單入口。
 - `logs\daily_analysis_scheduler` 曾屬歷史 `evidence`；2026-08-30 live observation

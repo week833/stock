@@ -23,11 +23,11 @@ echo( [新版研究分析]
 echo( N. 新版次日Top10研究分析
 echo(
 echo( [正式執行]
-echo( 1. MIX ALL 每日正式分析（Excel/PDF及三竹再製同步）
+echo( 1. MIX ALL 每日正式分析（Excel／HTML 報告）
 echo( 2. D-Stock 單股 H63 三個月相對強弱（訊號收盤至第63個交易日收盤）
 echo( 3. D-Stock 單股 H1 收盤估計（訊號收盤至下一個交易日收盤；預設開盤前版）
 echo( A. Central 中央市場資料手動更新（Central owner；僅手動，會連網寫入）
-echo( S. 獨立 Workflow Scheduler（Central→MIX→三竹編排）
+echo( S. 舊版 v1 Workflow Scheduler（Central→MIX→三竹；現行排程是 Windows 工作排程器）
 echo(
 echo( [Telegram]
 echo( T1. 啟動 Telegram 個股查詢 Bot
@@ -264,6 +264,7 @@ echo [錯誤] 找不到或無法進入選定入口工作目錄：%TARGET_CWD%
 goto :show_result
 
 :show_paths
+set "REPORT_ROOT=D:\TWStockData\report"
 cls
 echo(===============================================================
 echo(             固定入口、pointer 與報告路徑（唯讀）
@@ -274,7 +275,7 @@ call :print_path "D-Stock 單股 H63 三個月相對強弱" "%PROGRAMS_ROOT%sing
 call :print_path "D-Stock 單股 H1 收盤估計" "%PROGRAMS_ROOT%single_stock_analysis\tools\RUN_SINGLE_STOCK_TOMORROW_OPEN.cmd"
 call :print_path "Central owner 手動更新（正式流程不自動呼叫）" "%CENTRAL_ROOT%\一鍵更新.cmd"
 call :print_path "MIX ALL 每日正式分析" "%MIX_ROOT%\02_MIX_ALL正式報告.cmd"
-call :print_path "獨立 Workflow Scheduler" "%SCHEDULER_ROOT%\RUN_WORKFLOW_SCHEDULER.cmd"
+call :print_path "舊版 v1 Workflow Scheduler" "%SCHEDULER_ROOT%\RUN_WORKFLOW_SCHEDULER.cmd"
 echo(
 echo( [Telegram 一鍵入口]
 call :print_path "Telegram 個股 Bot" "%PROGRAMS_ROOT%telegram_report_delivery\RUN_COMMAND_BOT.cmd"
@@ -282,16 +283,25 @@ call :print_path "Telegram Bot 狀態" "%PROGRAMS_ROOT%telegram_report_delivery\
 call :print_path "MIX 正式報告傳送" "%PROGRAMS_ROOT%telegram_report_delivery\RUN_SEND_MIX_REPORT.cmd"
 call :print_path "MIX 08:00 排程唯讀檢查" "%PROGRAMS_ROOT%telegram_report_delivery\SHOW_MIX_WEEKDAY_0800_TASK.cmd"
 echo(
-echo( [正式 pointer／manifest 與報告根目錄]
+echo( [正式 pointer 與狀態]
 call :print_path "Central 目前發布指標" "D:\TWStockData\shared_market_data\_metadata\stock_data_current.json"
 call :print_path "開盤前版 H1 快照指標" "D:\TWStockData\program_data\stock_daily_preopen\predictions\latest.json"
 call :print_path "H63 U7 快照指標" "D:\TWStockData\program_data\stock_h63_xs\predictions\latest.json"
-call :print_path "MIX C0 report pointer" "D:\TWStockData\program_data\mix\reports\LATEST_C0_RUN.json"
+call :print_path "MIX C0 report pointer" "%REPORT_ROOT%\MIX\LATEST_C0_RUN.json"
 call :print_path "Telegram Bot heartbeat" "D:\TWStockData\services\telegram\data\stock_command_bot.heartbeat.json"
-call :print_path "D-Stock 個股報告目錄（按需產生，沒有最新指標）" "D:\TWStockData\program_data\dstock_single\reports\c0"
-call :print_path "Telegram 個股工作輸出" "D:\TWStockData\program_data\dstock_single\telegram_jobs"
-call :print_path "MIX 輸出根目錄" "D:\TWStockData\program_data\mix\outputs"
-call :print_path "MIX PDF 報告根目錄" "D:\TWStockData\program_data\mix\reports\pdf"
+echo(
+echo( [中央報表資料夾]
+call :print_path "中央報表根目錄" "%REPORT_ROOT%"
+call :print_path "MIX 報表" "%REPORT_ROOT%\MIX"
+call :print_path "MIX C0 完整報告" "%REPORT_ROOT%\MIX\c0"
+call :print_path "MIX 開盤前 A 報告" "%REPORT_ROOT%\MIX\開盤前A"
+call :print_path "次日 Top10 Excel" "%REPORT_ROOT%\次日Top10"
+call :print_path "次日 Top10 完整報告" "%REPORT_ROOT%\次日Top10\完整報告"
+call :print_path "D-Stock 個股分析報告" "%REPORT_ROOT%\個股分析"
+call :print_path "Telegram 個股報告" "%REPORT_ROOT%\Telegram個股"
+call :print_path "選股模擬報告" "%REPORT_ROOT%\選股模擬"
+call :print_path "模型研究報告" "%REPORT_ROOT%\模型研究"
+call :print_path "H63 模型研究報告" "%REPORT_ROOT%\模型研究\H63"
 echo(
 echo( 動態最新檔名依 pointer／manifest 宣告；本選單不猜測日期化檔名。
 pause

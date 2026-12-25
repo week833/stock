@@ -710,8 +710,24 @@ class PublishedRowCacheTests(unittest.TestCase):
                 patch.object(sources, '_stream_rows', wraps=sources._stream_rows) as stream:
             self.assertEqual(self.select(self.reader(), route_id), expected)
             self.assertEqual(stream.call_count, 1)
-        with patch.object(sources.os, 'replace', side_effect=PermissionError('fixture')):
-            self.assertEqual(self.select(self.reader(), route_id), expected)
+
+        real_replace = os.replace
+        cache_root = self.cache.resolve()
+        denied = set()
+
+        def replace_except_row_cache(temporary, destination, *args, **kwargs):
+            target = Path(destination).resolve()
+            if target.parent == cache_root and target.suffix == '.json':
+                denied.add(target)
+                raise PermissionError('fixture row cache is not writable')
+            return real_replace(temporary, destination, *args, **kwargs)
+
+        with patch.object(sources.os, 'replace', side_effect=replace_except_row_cache), \
+                patch.object(sources, '_stream_rows', wraps=sources._stream_rows) as stream, \
+                self.reader() as reader:
+            self.assertEqual(self.select(reader, route_id), expected)
+            self.assertEqual(len(denied), 1)
+            self.assertEqual(stream.call_count, 1)
         self.assertEqual(list(self.cache.glob('*')), [])
 
     def test_prepared_small_cache_keeps_v1_format(self):

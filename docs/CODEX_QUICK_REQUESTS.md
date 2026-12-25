@@ -14,7 +14,7 @@
 | 先分析 | `分析 <問題>，列出原因與計畫，等我說可以再修改。` |
 | 直接修正 | `直接修正 <問題>；保留現有入口；只做必要驗證。` |
 | 執行 MIX 全市場分析 | `執行 D:\MIX All\02_MIX_ALL正式報告.cmd；核對正式成品；失敗才附錯誤摘要。` |
-| 更新 Central 共用資料 | `執行 D:\TWStockData\services\market_update\一鍵更新.cmd；確認 Central owner 與 receipt；明確說明網路與寫入結果。` |
+| 更新 Central 共用資料 | `執行 D:\TWStockData\services\market_update\一鍵更新.cmd；確認 Central owner 與中央發布指標 _metadata\stock_data_current.json；明確說明網路與寫入結果。` |
 | 驗證最新個股報告 | `驗證 D-stock 最新個股報告，不重跑分析，只回報錯誤與警告。` |
 | 單股報告 | `分析 <股票代號>，產生 H1（下一交易日收盤估計）與 H63（三個月相對強弱）報告。` |
 | Telegram 傳送 | `只傳送已驗證的 MIX 正式報告；不重跑分析；回報 manifest 與傳送狀態。` |
@@ -44,7 +44,7 @@
 - 2026-08-30 live observation：User PATH 中舊的
   `D:\stock\programs\full_market_analysis` segment 已移除 1 筆（35→34），target count
   為 0；Machine PATH 未變更，其餘 segment 順序與文字保留。
-- 正式驗收以 `D:\TWStockData\services\acceptance\latest.json`、Central receipt
-  與各系統 manifest 為準；`blocked`、`fail` 或缺失時必須照實回報。
+- 正式驗收以 `D:\TWStockData\services\acceptance\latest.json`、中央發布指標
+  `_metadata\stock_data_current.json` 與各系統 manifest 為準；`blocked`、`fail` 或缺失時必須照實回報。
 
 預設回覆只有：結果、修改檔案、實際驗證、待決事項。

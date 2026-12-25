@@ -22,7 +22,7 @@ $workingFull = [System.IO.Path]::GetFullPath($workingDirectory).TrimEnd($separat
 if ($workingFull -ne $suiteFull) {
     throw 'MIX schedule working directory does not match sender suite'
 }
-$expectedSource = 'D:\TWStockData\program_data\mix\reports\LATEST_C0_RUN.json'
+$expectedSource = 'D:\TWStockData\report\MIX\LATEST_C0_RUN.json'
 $actualSource = [string]($contract.publication_contract.source)
 if ($actualSource -ne $expectedSource) {
     throw 'MIX schedule source is not the canonical production pointer'

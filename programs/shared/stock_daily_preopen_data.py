@@ -39,6 +39,11 @@ HISTORIC_HEAD = cache_lifecycle.PREOPEN_HISTORIC_HEAD
 PRICE_COLS = ["date", "stock_id", "open", "high", "low", "close", "Trading_Volume", "Trading_money"]
 OFFICIAL_COLS = ["date", "stock_id", "market", "open", "high", "low", "close", "volume", "amount", "transactions", "name"]
 US_GATE_INSTRUMENTS = ("us_sp500", "us_semiconductor", "us_nasdaq")
+GLOBAL_VINTAGE_ATTR = "preopen_global_vintages.v1"
+GLOBAL_COLS = ["date", "instrument", "adj_close", "close"]
+_CLOCKED_GLOBAL = {"wti": "CL=F", "gold": "GC=F"}
+_YAHOO_TIME_SCHEMA = "twstock-updater.yahoo-bar-time.v2"
+_TAIPEI = dt.timezone(dt.timedelta(hours=8))
 DIVIDEND_ROUTE = "finmind_dividend_result"
 DIVIDEND_COLS = ["date", "stock_id", "before_price", "after_price"]
 STITCH_REPAIR_TOL = float(np.log1p(0.01))  # |log return gap| > 1% against the confirmed raw return is a stitch error
@@ -67,9 +72,10 @@ def _sha256_bytes(raw):
 
 class _LeasedRoutes(dict):
     """A dict-compatible pinned head whose source files stay live while in use."""
-    def __init__(self, values, lease):
+    def __init__(self, values, lease, *, global_read=None):
         super().__init__(values)
         self._reader_lease = lease
+        self._global_read = global_read
 
     def close(self):
         if self._reader_lease is not None:
@@ -105,7 +111,9 @@ def read_head(sha=None, central=CENTRAL):
                 "sha256": sha, "size": len(raw)}, expand=False))
         lease = cache_lifecycle.CacheLease(registry, "source-" + sha,
             physical_refs=refs, already_locked=True)
-        return sha, _LeasedRoutes(routes, lease), manifest
+        read_at = dt.datetime.now(dt.timezone.utc).isoformat()
+        return sha, _LeasedRoutes(routes, lease, global_read={
+            "central": str(root), "head_sha256": sha, "read_at": read_at}), manifest
 
 
 def live_shared_data_references(shared_root=CENTRAL):
@@ -417,6 +425,220 @@ def build_chips(routes, cache_dir, sha):
     return chips
 
 
+def _clock(value):
+    try:
+        value = dt.datetime.fromisoformat(value)
+        return value.astimezone(dt.timezone.utc) if value.utcoffset() is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _business_day(value):
+    try:
+        return dt.date.fromisoformat(value).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def _global_json(root, claim, prefix):
+    digest, size = claim["sha256"], claim["size"]
+    relative = claim.get("path", claim.get("ref"))
+    if (not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or type(size) is not int or size <= 0 or relative not in {
+                f"{prefix}/{digest}.json", f"{prefix}/{digest}"}):
+        raise PreopenDataError("Global object reference does not match its digest")
+    path = root / relative
+    if not path.exists():
+        path = root / f"{prefix}/{digest}.json"
+    raw = path.read_bytes()
+    if len(raw) != size or _sha256_bytes(raw) != digest:
+        raise PreopenDataError("Global object bytes do not match the published reference")
+    return json.loads(raw)
+
+
+def _global_observations(root, entry):
+    """Index original observations attached to the exact adopted Global body."""
+    reference = entry["coverage_ref"]
+    body = _global_json(root, reference, "_metadata/coverage/global_market_history")
+    if (body["schema"] != "twstock-updater.published-coverage.v1"
+            or body["route_id"] != "global_market_history"
+            or body["object"] != {key: entry[key] for key in ("path", "sha256", "size")}):
+        raise PreopenDataError("Global coverage does not bind the published body")
+    clocks = {}
+    for item in body["units"]:
+        unit, adoption, source = (item[key] for key in ("unit", "adoption", "source_evidence"))
+        selector = unit.get("selector") or {}
+        instrument = selector.get("instrument")
+        if (instrument not in _CLOCKED_GLOBAL or selector.get("symbol") != _CLOCKED_GLOBAL[instrument]
+                or selector.get("interval") != "1d" or unit.get("source") != "yahoo"
+                or unit.get("dataset") != "chart" or unit.get("route_id") != "global_market_history"
+                or unit.get("kind") != "range" or unit.get("key") != instrument
+                or (unit.get("scope") or {}).get("kind") != "single_instrument"
+                or source.get("provider") != "yahoo" or source.get("native_unit") != unit
+                or source.get("http_status") != 200 or source.get("status") != "SUCCESS"
+                or source.get("request_complete") is not True or source.get("source_scope_complete") is not True
+                or source.get("invalid_row_count") != 0 or not source.get("row_count")
+                or item.get("state") != "complete" or adoption.get("adopted") is not True
+                or adoption.get("object_sha256") != entry["sha256"]):
+            continue
+        clock = _clock(source.get("observed_at"))
+        digest, size = source.get("sha256"), source.get("size")
+        if (clock is None or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                or type(size) is not int or size <= 0 or not any(
+                    row.get("sha256") == digest and row.get("size") == size and row.get("http_status") == 200
+                    and _clock(row.get("observed_at")) == clock for row in source.get("response_receipts", ()))):
+            continue
+        bounds = adoption.get("row_bounds") or {}
+        starts = [_business_day(value) for value in (
+            bounds.get("min_date"), unit.get("from_date"), source.get("reusable_from"))]
+        ends = [_business_day(value) for value in (
+            bounds.get("max_date"), unit.get("to_date"), source.get("reusable_to"))]
+        if all(starts + ends) and (start := max(starts)) <= (end := min(ends)):
+            clocks.setdefault((instrument, clock), []).append((start, end, {
+                "kind": "adopted_native_observation", "coverage_ref": reference.get("path", reference.get("ref")),
+                "coverage_sha256": reference["sha256"], "coverage_size": reference["size"],
+                "raw_sha256": digest, "raw_size": size}))
+    return clocks
+
+
+def _add_global_versions(tape, records, entry, known_by, witness, clocks=None):
+    clocks = clocks or {}
+    for row in records:
+        instrument = row.get("instrument")
+        if instrument not in _CLOCKED_GLOBAL or row.get("symbol") != _CLOCKED_GLOBAL[instrument]:
+            continue
+        day = _business_day(row.get("date"))
+        if day is None:
+            continue
+        field = "adj_close"
+        price = pd.to_numeric(row.get(field), errors="coerce")
+        if pd.isna(price):
+            field = "close"
+            price = pd.to_numeric(row.get(field), errors="coerce")
+        if pd.isna(price) or not np.isfinite(price):
+            continue
+        origin = _clock(row.get("_shared_collected_at"))
+        if origin is not None and origin > known_by:
+            continue
+        if row.get("source_time_schema") == _YAHOO_TIME_SCHEMA and row.get("source_close_at") is not None:
+            close, bucket = _clock(row["source_close_at"]), _clock(row.get("source_bar_at"))
+            if close is None or bucket is None or close <= bucket or close > (origin or known_by):
+                continue
+        evidence, seen = witness, known_by
+        for start, end, claim in clocks.get((instrument, origin), ()):
+            if start <= day <= end:
+                evidence, seen = claim, origin
+                break
+        tape["versions"][instrument].append({"date": day, "symbol": row["symbol"], "field": field, "value": float(price),
+            "known_by": seen.isoformat(), "version_at": (origin or seen).isoformat(),
+            "proof": {**evidence, "body_ref": entry["path"], "body_sha256": entry["sha256"], "body_size": entry["size"]}})
+
+
+def _snapshot_global_witness(root, cache_dir, signal, read_at, active_head, active_entry, active_records):
+    """Look only in the requested signal's retained official snapshots."""
+    if signal is None:
+        return None
+    base = Path(cache_dir).parent
+    candidates = []
+    for path in (base / "predictions" / signal).glob("*.json"):
+        if re.fullmatch(r"[0-9]{8}T[0-9]{6}Z_[a-f0-9]{8}", path.stem) is None:
+            continue
+        try:
+            raw = path.read_bytes()
+            meta = json.loads(raw)
+            head, created = meta["central_head_sha256"], _clock(meta["created_at"])
+            target = _business_day(meta["target_date"])
+            if (meta.get("schema") != "tw-stock-preopen-latest-v1"
+                    or meta.get("snapshot_schema") != "tw-stock-preopen-snapshot-v1" or meta.get("run_id") != path.stem
+                    or meta.get("signal_date") != signal or target is None or target <= signal
+                    or not isinstance(head, str) or re.fullmatch(r"[0-9a-f]{64}", head) is None
+                    or created is None or created > read_at
+                    or (meta.get("ledger") or {}).get("status") == "skipped"):
+                continue
+            cutoff = dt.datetime.combine(dt.date.fromisoformat(target), dt.time(8, 30), _TAIPEI)
+            if created > cutoff or read_at <= cutoff:
+                continue
+            provenance = meta["data_provenance"]
+            relative = f"predictions/{signal}/{path.stem}.parquet"
+            if provenance["central_head_sha256"] != head or meta.get("snapshot") != relative:
+                continue
+            candidates.append((head == active_head, created, path.stem, head, relative,
+                meta["snapshot_sha256"], provenance["objects"]["global_market_history"]["sha256"], _sha256_bytes(raw)))
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            continue
+    for _, created, _run, head, relative, snap_digest, object_digest, meta_digest in sorted(candidates, reverse=True):
+        try:
+            if _sha256_bytes((base / relative).read_bytes()) != snap_digest:
+                continue
+            proof = {"kind": "retained_preopen_snapshot", "head_sha256": head,
+                "snapshot_ref": relative, "snapshot_sha256": snap_digest,
+                "snapshot_manifest_ref": str(Path(relative).with_suffix(".json").as_posix()),
+                "snapshot_manifest_sha256": meta_digest}
+            if head == active_head:
+                if object_digest == active_entry["sha256"]:
+                    return active_entry, active_records, created, proof
+                continue
+            registry = cache_lifecycle.source_registry(root)
+            with cache_lifecycle.catalog_lock(registry):
+                archived, archive_ref = cache_lifecycle.publication_metadata(root, head)
+                [entry] = [dict(item, route_id="global_market_history") for item in archived["datasets"]
+                           if item["route_id"] == "global_market_history" and item["sha256"] == object_digest]
+                physical = [{"root": str(root), "ref": archive_ref, "expand": False},
+                    {"root": str(root), "ref": {"ref": entry["path"], "sha256": object_digest, "size": entry["size"]},
+                     "expand": False, "route_ids": ["global_market_history"]}]
+                lease = cache_lifecycle.CacheLease(registry, "source-" + head, physical_refs=physical, already_locked=True)
+            with lease:
+                rows = _global_json(root, entry, "_objects")
+            return entry, rows, created, proof
+        except (OSError, KeyError, TypeError, ValueError, PreopenDataError):
+            continue
+    return None
+
+
+def _load_global_misc(routes, cache_dir, sha):
+    entry = _route(routes, "global_market_history", sha)
+    read = getattr(routes, "_global_read", None)
+    tape = None
+    if read is None:
+        g = load_object(entry, GLOBAL_COLS, cache_dir).copy()
+    else:
+        root, observed = Path(read["central"]), _clock(read["read_at"])
+        tape = {"schema": GLOBAL_VINTAGE_ATTR, "scope": list(_CLOCKED_GLOBAL), "read_at": read["read_at"],
+                "versions": {key: [] for key in _CLOCKED_GLOBAL}, "diagnostic": {
+                    "scope": list(_CLOCKED_GLOBAL), "reader_observed_at": read["read_at"], "head_sha256": sha}}
+        try:
+            records = _global_json(root, entry, "_objects")
+            g = pd.DataFrame.from_records(records, columns=GLOBAL_COLS)
+        except (OSError, KeyError, ValueError, TypeError, PreopenDataError):
+            # Retain the existing projection fallback; never treat it as a time witness.
+            g = load_object(entry, GLOBAL_COLS, cache_dir, central=root).copy()
+            tape["diagnostic"]["current_body"] = "proof_unavailable"
+        else:
+            if observed is not None:
+                try:
+                    clocks = _global_observations(root, entry)
+                except (OSError, KeyError, TypeError, ValueError, AttributeError, PreopenDataError):
+                    clocks = {}
+                    tape["diagnostic"]["native_observations"] = "proof_unavailable"
+                _add_global_versions(tape, records, entry, observed, {"kind": "pinned_head", "head_sha256": sha}, clocks)
+                witness = _snapshot_global_witness(root, cache_dir, getattr(routes, "_global_signal_date", None),
+                    observed, sha, entry, records)
+                if witness is not None:
+                    old_entry, old_rows, old_read_at, proof = witness
+                    _add_global_versions(tape, old_rows, old_entry, old_read_at, proof)
+                    tape["diagnostic"]["retained_snapshot"] = proof
+                else:
+                    tape["diagnostic"]["retained_snapshot"] = "no_qualified_witness_for_signal"
+        tape["diagnostic"]["candidate_counts"] = {key: len(rows) for key, rows in tape["versions"].items()}
+    g["date"] = _to_date(g["date"])
+    g["px"] = pd.to_numeric(g["adj_close"], errors="coerce").fillna(pd.to_numeric(g["close"], errors="coerce"))
+    g = g.dropna(subset=["px"]).drop_duplicates(["instrument", "date"], keep="last")
+    wide = g.pivot(index="date", columns="instrument", values="px").sort_index()
+    if tape is not None:
+        wide.attrs[GLOBAL_VINTAGE_ATTR] = tape
+    return wide
+
+
 def build_misc(routes, cache_dir, sha):
     rev = load_object(_route(routes, "finmind_month_revenue", sha), ["stock_id", "revenue", "revenue_year", "revenue_month"], cache_dir).copy()
     rev["stock_id"] = rev["stock_id"].astype(str)
@@ -428,12 +650,7 @@ def build_misc(routes, cache_dir, sha):
     info["stock_id"] = info["stock_id"].astype(str)
     info = info[_ordinary(info["stock_id"])].sort_values("date")
     info["date"] = _to_date(info["date"])
-    g = load_object(_route(routes, "global_market_history", sha), ["date", "instrument", "adj_close", "close"], cache_dir).copy()
-    g["date"] = _to_date(g["date"])
-    g["px"] = pd.to_numeric(g["adj_close"], errors="coerce").fillna(pd.to_numeric(g["close"], errors="coerce"))
-    g = g.dropna(subset=["px"]).drop_duplicates(["instrument", "date"], keep="last")
-    gw = g.pivot(index="date", columns="instrument", values="px").sort_index()
-    return rev, info[["stock_id", "date", "industry_category", "market"]], gw
+    return rev, info[["stock_id", "date", "industry_category", "market"]], _load_global_misc(routes, cache_dir, sha)
 
 
 def _coverage_counts(entry):
@@ -453,6 +670,8 @@ def load_inputs(cache_dir, head_sha=None, historic_sha=HISTORIC_HEAD, central=CE
     hist_sha, hist_routes, _ = read_head(historic_sha, central)
     px = build_prices(cur_routes, hist_routes, cache_dir, cur_sha, hist_sha)
     ch = build_chips(cur_routes, cache_dir, cur_sha)
+    if isinstance(cur_routes, _LeasedRoutes) and not px.empty:
+        cur_routes._global_signal_date = px["date"].max().date().isoformat()
     rv, info, g = build_misc(cur_routes, cache_dir, cur_sha)
     used = ["finmind_price_adj", "official_market_daily", "finmind_institutional", "finmind_margin", "finmind_day_trading",
             "finmind_per", "finmind_shareholding", "finmind_month_revenue", "finmind_stock_info", "global_market_history"]
@@ -467,6 +686,9 @@ def load_inputs(cache_dir, head_sha=None, historic_sha=HISTORIC_HEAD, central=CE
         "historic_objects": {r: hist_routes[r]["sha256"] for r in ("finmind_price_adj", "official_market_daily")},
         "stitch_repair": LAST_STITCH_REPAIR_REPORT,
     }
+    tape = getattr(g, "attrs", {}).get(GLOBAL_VINTAGE_ATTR)
+    if tape is not None:
+        provenance["global_clock"] = tape["diagnostic"]
     return {"px": px, "ch": ch, "rv": rv, "info": info, "g": g, "provenance": provenance}
 
 

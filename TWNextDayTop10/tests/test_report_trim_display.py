@@ -48,7 +48,7 @@ def _time_payload(context=None, labels=(), stale=True, **data_time):
 
 def _top_row(stock, **values):
     return {"stock_id": stock, "market": "TWSE", "name": "合成" + stock, "probability": 0.6, "expected_return": 0.01,
-            "display_order": 1, "model_source_text": "開盤前版", "data_date_text": "20261022（快照訊號日）",
+            "display_order": 1, "model_source_text": "開盤前版", "data_date_text": "20261022（模型資料日）",
             "target_date_text": "20261023", "data_reminder": "快照未提供逐股行情日期", **values}
 
 
@@ -108,7 +108,7 @@ def test_top10_common_line_only_for_columns_uniform_across_preopen_rows():
     columns, common = reporting._top10_columns({"model_source": "preopen", "top10": rows})
     # 全部同值：模型來源欄省略（見標題），資料日／本股目標日／資料提醒併成表上方一行；可交易欄只在全部股票表。
     assert columns == reporting.COLUMNS
-    assert common == "各檔共同：資料日 20261022（快照訊號日）；本股目標日 20261023；快照未提供逐股行情日期。"
+    assert common == "各檔共同：資料日 20261022（模型資料日）；本股目標日 20261023；快照未提供逐股行情日期。"
     rows[1].update(data_date_text="20261021", data_reminder="資料落後1交易日，依既有資料分析")
     columns, common = reporting._top10_columns({"model_source": "preopen", "top10": rows})
     assert [key for key, _ in columns[len(reporting.COLUMNS):]] == ["data_date_text", "data_reminder"]
@@ -292,7 +292,8 @@ def test_excel_c0_fallback_detail_and_rows_not_repeated(available_case, monkeypa
     choice = preopen_source.PreopenChoice("auto", "default", "c0", "unavailable", reason="preopen_target_mismatch",
                                           detail=TARGET_MISMATCH, expected_signal_date=ASOF)
     context = {"effective_profile": "C0", "horizon": 1, "price_basis": "adjusted_close_return",
-               "ranking_status": "model_values_displayed_effect_unknown", "ranking_note": "依模型數值展示；排序效果與交易效益未驗",
+               "ranking_status": "model_values_displayed_effect_unknown",
+               "ranking_note": "依上漲機率、預估漲幅%、每張預估獲利依序由高到低展示；排序效果與交易效益未驗",
                "analysis_asof": ASOF, "base_session": ASOF, "target_session": "2026-10-23",
                "base_session_by_market": {"TWSE": ASOF, "TPEX": TPEX_DAY}, **preopen_source.report_fields(choice)}
     c0 = available_case.c0
@@ -305,9 +306,12 @@ def test_excel_c0_fallback_detail_and_rows_not_repeated(available_case, monkeypa
     assert "原因詳情：快照目標日 20261026／已驗證下一交易日 20261023" in texts
     # C0 的各市場日期在 D2，資料時間提示只留非最新徽章。
     assert "【非最新資料】" in texts and top["D2"] == "各市場：上櫃 20261021／上市 20261022"
-    # 依模型數值展示時，排序狀態與 A4 相同、交易效果與使用限制相同，都不另列；使用限制照列。
+    # 排序已在 A4 說明，C0 沒有未還原價，交易效果則在使用限制保留。
     assert "排序狀態" not in notes and "模型與交易效果" not in notes and "現役模型版本" not in notes
-    assert "展示順序依模型數值；排序效果與交易效益未驗。" in texts and "交易效益尚未確認" in lineage["使用限制"]
+    assert "展示順序：依上漲機率→預估漲幅%→每張預估獲利由高到低；排序效果與交易效益未驗。" in texts
+    assert "交易效益尚未確認" in lineage["使用限制"]
+    assert "每張預估獲利（元）" in texts and "獲利未提供" in "\n".join(texts)
+    assert all(row["expected_profit_per_lot"] is None for row in payload["predictions"])
     assert payload["preopen_status"]["detail"] == TARGET_MISMATCH  # 原始資料不改寫
 
 

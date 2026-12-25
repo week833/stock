@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
+import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import textwrap
-from datetime import date, timedelta
+import uuid
+import zlib
+from contextlib import ExitStack
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -19,24 +27,35 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 import stock_candidate_report as report
 import report_comparison_bridge as comparison_bridge
+import stock_report_analysis
 
 
 _CACHE_CHILD = r"""
 import copy, hashlib, json, os, sys, types
+from datetime import timedelta
 from pathlib import Path
 request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 sys.path.insert(0, request["bridge_dir"])
 import report_comparison_bridge as bridge
+import stock_report_analysis as analysis
 bridge._comparison_temp_root = lambda: Path(request["bridge_dir"]) / "consumer_temp"
 engine = types.ModuleType("stock_report_comparison")
 engine.__file__ = request["engine_file"]
 engine.SCHEMA = request.get("engine_schema", "stock-report-comparison-v1")
+engine.SINGLE_STOCK_POLICY = "single-stock-comparison-v2"
 engine.CENTRAL_ROOT = Path(request["central_root"])
 calls = []
-def build(stocks, signal, *, head_sha=None, **kwargs):
+def build(stocks, signal, *, head_sha, use_verified_projection, consumer_temp_root,
+          single_stock_cutoff, single_stock_clock):
+    assert use_verified_projection is True
+    assert consumer_temp_root == Path(request["bridge_dir"]) / "consumer_temp"
+    assert single_stock_clock is analysis.report_publication_evidence
+    assert single_stock_cutoff.utcoffset() == timedelta(hours=8)
     calls.append((stocks, signal, head_sha))
     return {stock: {"schema": engine.SCHEMA, "stock_id": stock, "signal_date": bridge._signal_date(signal),
         "source_head_sha256": head_sha or "c" * 64, "source_status": "PARTIAL",
+        "comparison_policy": engine.SINGLE_STOCK_POLICY, "availability_cutoff": single_stock_cutoff.isoformat(),
+        "source_pin_mode": "analysis_pinned_head" if head_sha else "newly_pinned_for_comparison",
         "metrics": [{"項目": "月營收", "資料期間": "202609", "本期值": None, "比較": "部分資料",
                      "解讀": "缺值保留，未補零。", "資料日期": "20261009"}],
         "notes": ["PARTIAL；舊資料日期20261009，缺值原樣保留。"]} for stock in stocks}
@@ -111,6 +130,7 @@ def _run_handoff_child(tmp_path, request, environment, label):
     ("head", "selected"), ("stock", "selected"), ("asof", "selected"),
     ("schema", "selected"), ("root", "selected"), ("engine", "selected"), ("bridge", "selected"),
     ("no_expected_sha", "selected"), ("no_head", "selected"),
+    ("cutoff", "selected"), ("policy_version", "selected"), ("analysis_sha", "selected"),
     ("read_error", "selected"), ("write_error", "selected"),
 ])
 def test_job_comparison_handoff_uses_two_fresh_children_and_preserves_predictions(tmp_path, monkeypatch, case, kind):
@@ -118,10 +138,12 @@ def test_job_comparison_handoff_uses_two_fresh_children_and_preserves_prediction
     source = Path(comparison_bridge.__file__)
     private_bridge = tmp_path / source.name
     private_bridge.write_bytes(source.read_bytes())
+    analysis_source = Path(stock_report_analysis.__file__)
+    (tmp_path / analysis_source.name).write_bytes(analysis_source.read_bytes())
     engine_file = tmp_path / "fixture_engine.py"
     engine_file.write_text("# fixture engine identity\n", encoding="utf-8", newline="\n")
     engine = SimpleNamespace(__file__=str(engine_file), CENTRAL_ROOT=tmp_path / "fixture_central",
-                             SCHEMA="stock-report-comparison-v1")
+                             SCHEMA="stock-report-comparison-v1", SINGLE_STOCK_POLICY="single-stock-comparison-v2")
     engine_sha = comparison_bridge.hashlib.sha256(engine_file.read_bytes()).hexdigest()
     monkeypatch.setattr(comparison_bridge, "_engine", lambda: engine)
     monkeypatch.setitem(comparison_bridge._ENGINE_SOURCE_BINDINGS, id(engine), (engine, engine_sha))
@@ -146,18 +168,32 @@ def test_job_comparison_handoff_uses_two_fresh_children_and_preserves_prediction
     second_payload = _handoff_payload(1, kind=kind)
     second_request = {**base, "payload": second_payload}
     cache_file = cache_dir / comparison_bridge.CACHE_FILE_NAME
+    if case != "write_error":
+        envelope = json.loads(cache_file.read_text(encoding="utf-8"))
+        identity = comparison_bridge._cache_identity(first["payload"], nonce)
+        assert "identity" not in envelope
+        assert envelope["identity_sha256"] == comparison_bridge.hashlib.sha256(
+            comparison_bridge._canonical(identity)).hexdigest()
     if case == "missing":
         cache_file.unlink()
     elif case == "truncated":
         cache_file.write_bytes(b'{"schema":')
     elif case == "bytes_tamper":
         cache_file.write_bytes(cache_file.read_bytes() + b" ")
-    elif case in {"block_tamper", "context"}:
+    elif case in {"block_tamper", "context", "policy_version", "analysis_sha"}:
         envelope = json.loads(cache_file.read_text(encoding="utf-8"))
         if case == "block_tamper":
             envelope["block"]["notes"].append("unauthorized fixture mutation")
         else:
-            envelope["identity"]["context"] = "other-consumer"
+            field, replacement = {
+                "context": ("context", "other-consumer"),
+                "policy_version": ("comparison_policy", "single-stock-comparison-v1"),
+                "analysis_sha": ("analysis_sha256", "0" * 64),
+            }[case]
+            assert identity[field] != replacement
+            changed_identity = {**identity, field: replacement}
+            envelope["identity_sha256"] = comparison_bridge.hashlib.sha256(
+                comparison_bridge._canonical(changed_identity)).hexdigest()
         cache_file.write_bytes(comparison_bridge._canonical(envelope))
         environment[prefix + "READ_SHA256"] = comparison_bridge.hashlib.sha256(cache_file.read_bytes()).hexdigest()
     elif case == "job":
@@ -172,6 +208,8 @@ def test_job_comparison_handoff_uses_two_fresh_children_and_preserves_prediction
         second_payload = _handoff_payload(1, kind=kind, stock="2317")
     elif case == "asof":
         second_payload = _handoff_payload(1, kind=kind, signal="2026-10-15")
+    elif case == "cutoff":
+        second_payload = _handoff_payload(1, kind=kind, signal="2026-10-16T14:00:00+08:00")
     elif case == "date_spelling":
         second_payload = _handoff_payload(1, kind=kind, signal="20261016")
     elif case == "schema":
@@ -198,12 +236,230 @@ def test_job_comparison_handoff_uses_two_fresh_children_and_preserves_prediction
     assert first["block"]["source_status"] == second["block"]["source_status"] == "PARTIAL"
     assert first["block"]["metrics"][0]["本期值"] is second["block"]["metrics"][0]["本期值"] is None
     assert first["block"]["notes"] == second["block"]["notes"]
+    assert first["block"]["comparison_policy"] == second["block"]["comparison_policy"] == "single-stock-comparison-v2"
+    assert first["block"]["availability_cutoff"] == "2026-10-16T23:59:59.999999+08:00"
+    assert first["block"]["source_pin_mode"] == "analysis_pinned_head"
+    assert second["block"]["source_pin_mode"] == (
+        "newly_pinned_for_comparison" if case == "no_head" else "analysis_pinned_head")
+    if case == "cutoff":
+        assert first["block"]["signal_date"] == second["block"]["signal_date"] == "2026-10-16"
+        assert second["block"]["availability_cutoff"] == "2026-10-16T14:00:00+08:00"
     if case in {"hit", "date_spelling"}:
         assert first["block"] == second["block"]
     else:
         assert second["block"]["stock_id"] == second_payload["stock"]["stock_id"]
-        assert second["block"]["signal_date"] == comparison_bridge._signal_date(
-            second_payload.get("asof") or second_payload["analysis_asof"])
+        signal = second_payload.get("asof") or second_payload["analysis_asof"]
+        cutoff = stock_report_analysis.report_availability_cutoff(signal)
+        assert second["block"]["signal_date"] == cutoff.date().isoformat()
+
+
+_MMAP_COMPARISON_ENGINE = r"""
+from pathlib import Path
+from stock_report_analysis import report_publication_evidence
+
+SCHEMA = "stock-report-comparison-v1"
+SINGLE_STOCK_POLICY = "single-stock-comparison-v2"
+CENTRAL_ROOT = Path(__file__).parent / "isolated_central"
+calls = []
+
+
+def fixture_temp_root():
+    return Path(__file__).parent
+
+
+def fixture_comparisons(stocks, signal, *, head_sha, use_verified_projection, consumer_temp_root,
+                        single_stock_cutoff, single_stock_clock):
+    assert use_verified_projection is True
+    assert consumer_temp_root == fixture_temp_root()
+    assert single_stock_clock is report_publication_evidence
+    calls.append((stocks, signal, head_sha))
+    return {stock: {"schema": SCHEMA, "stock_id": stock,
+                    "signal_date": single_stock_cutoff.date().isoformat(),
+                    "source_head_sha256": head_sha, "source_pin_mode": "analysis_pinned_head",
+                    "source_status": "PARTIAL", "comparison_policy": SINGLE_STOCK_POLICY,
+                    "availability_cutoff": single_stock_cutoff.isoformat(),
+                    "metrics": [{"項目": "月營收", "本期值": None}],
+                    "notes": ["PARTIAL；原值或缺值保留，不補零。"]} for stock in stocks}
+
+
+def build_comparisons(stocks, signal, **kwargs):
+    return fixture_comparisons(stocks, signal, **kwargs)
+
+
+def different_loaded_code(stocks, signal, **kwargs):
+    result = fixture_comparisons(stocks, signal, **kwargs)
+    return result
+"""
+
+
+_MMAP_COMPARISON_CHILD = r"""
+import hashlib, importlib.util, json, os, sys
+from pathlib import Path
+
+request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+fixture_root = Path(request["engine_file"]).parent.resolve()
+real_central = os.path.normcase(r"D:\TWStockData\shared_market_data")
+
+
+def guard(event, args):
+    if event in {"socket.connect", "subprocess.Popen", "os.system"}:
+        raise AssertionError("isolated child cannot use network or grandchildren")
+    if event == "open" and isinstance(args[0], (str, bytes, os.PathLike)):
+        path = os.path.normcase(os.path.abspath(os.fsdecode(args[0])))
+        if path == real_central or path.startswith(real_central + os.sep):
+            raise AssertionError("isolated child cannot use real Central")
+        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+        if isinstance(args[2], int) and args[2] & write_flags and not Path(path).is_relative_to(fixture_root):
+            raise AssertionError("isolated child cannot write outside its fixture")
+
+
+sys.addaudithook(guard)
+sys.path.insert(0, request["src"])
+import report_comparison_bridge as bridge
+
+spec = importlib.util.spec_from_file_location("stock_report_comparison", request["engine_file"])
+engine = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = engine
+spec.loader.exec_module(engine)
+bridge._comparison_temp_root = engine.fixture_temp_root
+if request["change_loaded_code"]:
+    engine.build_comparisons.__code__ = engine.different_loaded_code.__code__
+payload = request["payload"]
+block = bridge.attach_report_comparison(payload)
+unsigned = {key: value for key, value in payload.items() if key != "runtime_payload_sha256"}
+assert payload["runtime_payload_sha256"] == hashlib.sha256(bridge._canonical(unsigned)).hexdigest()
+Path(request["result"]).write_text(json.dumps({"pid": os.getpid(), "calls": len(engine.calls),
+    "payload": payload, "block": block}, ensure_ascii=False, allow_nan=False), encoding="utf-8", newline="\n")
+"""
+
+
+def _formal_mmap_payload(horizon, **kwargs):
+    item = _handoff_payload(horizon, **kwargs)
+    item.update(schema=report.FORMAL_SCHEMA, deployment_status="active", research_only=False, promotion=True,
+                report_context={"schema": "single-stock-report-context-v1",
+                                "stock_id": item["stock"]["stock_id"], "asof": item["asof"], "sources": []})
+    return item
+
+
+def _run_mmap_comparison_child(tmp_path, engine_file, payload, environment, label, *, change_loaded_code=False):
+    entry = tmp_path / "mmap_comparison_child.py"
+    if not entry.exists():
+        entry.write_text(_MMAP_COMPARISON_CHILD, encoding="utf-8", newline="\n")
+    request_path, result_path = (tmp_path / (label + suffix) for suffix in ("_request.json", "_result.json"))
+    request = {"src": str(SRC), "engine_file": str(engine_file), "payload": payload,
+               "change_loaded_code": change_loaded_code, "result": str(result_path)}
+    request_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8", newline="\n")
+    child_env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
+    child_env.update(environment)
+    result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(entry), str(request_path)],
+                            env=child_env, cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(result_path.read_text(encoding="utf-8"))
+
+
+def _put_mmap_fixture_frame(owner, raw):
+    assert 0 < len(raw) <= 65532
+    owner._view[4:4 + len(raw)] = raw
+    owner._view[:4] = len(raw).to_bytes(4, "little")
+
+
+@pytest.fixture
+def mmap_comparison_dir(tmp_path):
+    with TemporaryDirectory(prefix="mmap-comparison-", dir=tmp_path) as directory:
+        yield Path(directory)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires a real Windows named anonymous mmap")
+@pytest.mark.parametrize("case", [
+    "hit", "same_day_cutoff", "different_head", "engine_source_sha", "loaded_code", "foreign_nonce",
+    "bad_frame", "reported_block", "read_sha", "inner_block",
+])
+def test_formal_comparison_mmap_two_children(mmap_comparison_dir, monkeypatch, case):
+    tmp_path = mmap_comparison_dir
+    engine_file = tmp_path / "mmap_comparison_fixture_engine.py"
+    engine_file.write_text(_MMAP_COMPARISON_ENGINE, encoding="utf-8", newline="\n")
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    spec = importlib.util.spec_from_file_location("stock_report_comparison", engine_file)
+    engine = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, engine)
+    spec.loader.exec_module(engine)
+    monkeypatch.setattr(comparison_bridge, "_comparison_temp_root", engine.fixture_temp_root)
+
+    nonce = uuid.uuid4().hex
+    prefix = comparison_bridge.CACHE_ENV_PREFIX
+    with ExitStack() as owners:
+        owner = comparison_bridge.open_memory_handoff(nonce)
+        assert owner is not None
+        owners.callback(owner.close)
+        assert owner.index == r"Local\DStockReportComparison-v1-" + nonce
+        first_input = _formal_mmap_payload(63)
+        first = _run_mmap_comparison_child(tmp_path, engine_file, first_input, {
+            prefix + "INDEX": owner.index, prefix + "NONCE": nonce, prefix + "PHASE": "write",
+        }, "h63")
+        assert first["calls"] == 1
+        assert first["payload"]["report_comparison"] == first["block"]
+        raw = comparison_bridge._read_memory_frame(owner._view)
+        assert 0 < len(raw) <= 65532 and json.loads(raw)["block"] == first["block"]
+        expected = comparison_bridge.memory_handoff_digest(owner, first["payload"], nonce)
+        assert expected == hashlib.sha256(raw).hexdigest()
+
+        second_input = _formal_mmap_payload(1)
+        if case == "same_day_cutoff":
+            second_input = _formal_mmap_payload(1, signal="2026-10-16T14:00:00+08:00")
+        elif case == "different_head":
+            second_input = _formal_mmap_payload(1, head="c" * 64)
+        elif case == "engine_source_sha":
+            engine_file.write_bytes(engine_file.read_bytes() + b"\n# H1 source identity changed\n")
+        elif case == "foreign_nonce":
+            nonce = uuid.uuid4().hex
+            other_owner = comparison_bridge.open_memory_handoff(nonce)
+            assert other_owner is not None
+            owners.callback(other_owner.close)
+            assert other_owner.index != owner.index
+            _put_mmap_fixture_frame(other_owner, raw)
+            owner = other_owner
+        elif case == "bad_frame":
+            owner._view[:4] = (65533).to_bytes(4, "little")
+        elif case == "reported_block":
+            changed_report = copy.deepcopy(first["payload"])
+            changed_report["report_comparison"]["notes"].append("封存報告的比較區塊不相同。")
+            expected = comparison_bridge.memory_handoff_digest(owner, changed_report, nonce)
+            assert expected is None
+        elif case == "read_sha":
+            expected = "0" * 64
+        elif case == "inner_block":
+            envelope = json.loads(raw)
+            envelope["block"]["notes"].append("未重新封存的內層比較區塊。")
+            changed_raw = comparison_bridge._canonical(envelope)
+            _put_mmap_fixture_frame(owner, changed_raw)
+            expected = hashlib.sha256(changed_raw).hexdigest()
+
+        second_environment = {}
+        if expected is not None:
+            second_environment = {prefix + "INDEX": owner.index, prefix + "NONCE": nonce,
+                                  prefix + "PHASE": "read", prefix + "READ_SHA256": expected}
+        second = _run_mmap_comparison_child(tmp_path, engine_file, second_input, second_environment, "h1",
+                                           change_loaded_code=case == "loaded_code")
+        assert second["calls"] == (0 if case == "hit" else 1)
+
+    assert engine.calls == []
+    assert first["pid"] != second["pid"]
+    assert first["payload"]["prediction"] == first_input["prediction"]
+    assert second["payload"]["prediction"] == second_input["prediction"]
+    assert first["payload"]["model_inputs"] == second["payload"]["model_inputs"] == first_input["model_inputs"]
+    assert second["payload"]["report_comparison"] == second["block"]
+    assert first["block"]["source_status"] == second["block"]["source_status"] == "PARTIAL"
+    assert first["block"]["metrics"][0]["本期值"] is second["block"]["metrics"][0]["本期值"] is None
+    assert first["block"]["notes"] == second["block"]["notes"]
+    assert first["block"]["signal_date"] == second["block"]["signal_date"] == "2026-10-16"
+    if case == "same_day_cutoff":
+        assert first["block"]["availability_cutoff"] == "2026-10-16T23:59:59.999999+08:00"
+        assert second["block"]["availability_cutoff"] == "2026-10-16T14:00:00+08:00"
+    elif case == "different_head":
+        assert first["block"]["source_head_sha256"] == "b" * 64
+        assert second["block"]["source_head_sha256"] == "c" * 64
+    else:
+        assert first["block"] == second["block"]
 
 
 def test_comparison_sections_preserve_values_without_per_row_caution_column(payload, content_converter):
@@ -350,7 +606,8 @@ def test_bound_report_context_and_insights_replace_legacy_display_without_mutati
             {"route_id": "finmind_per", "records": [{"date": "2026-10-16", "PER": 31.25}]},
             {"route_id": "global_market_history", "records": [
                 {"date": "2026-10-15", "symbol": "^SOX", "close": 6789.25, "unit": "points"}]}], "statuses": []}
-    def insights(item):
+    def insights(item, *, select_report_technical_features):
+        assert select_report_technical_features is report.select_report_technical_features
         assert item["report_context"]["stock_id"] == "2330" and item["horizon_sessions"] == horizon
         return {"summary": ["預估方向與報酬的正負號不一致，結論保留分歧。"],
                 "technical": ["收盤低於短期均線，量能未同步放大。"],
@@ -373,7 +630,7 @@ def test_bound_report_context_and_insights_replace_legacy_display_without_mutati
 
 
 def test_unknown_report_context_schema_uses_legacy_but_wrong_bound_stock_is_rejected(payload, content_converter, monkeypatch):
-    monkeypatch.setattr(report, "build_report_insights", lambda item: pytest.fail("Unrecognized context is not an insights input"))
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: pytest.fail("Unrecognized context is not an insights input"))
     payload["report_context"] = {"schema": "future-context-v2", "stock_id": "2330", "asof": payload["asof"], "sources": []}
     assert "20.5（倍）" in section_text(report.build_report_sections(payload))
     payload["report_context"].update(schema="single-stock-report-context-v1", stock_id="2376")
@@ -393,7 +650,7 @@ def test_verified_official_stock_profile_fills_only_missing_company_fields(
             "stock_id": "2376", "market": "TWSE", "stock_name": "技嘉科技", "industry": "電腦及週邊設備業",
             "classification_verified": True, "classification_observed_date": "2026-10-15",
             "source_route": "official_sector_features"}}
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         key: [] for key in ("summary", "technical", "fundamentals", "flows", "context", "data_notes")})
     original = copy.deepcopy(payload)
     text = section_text(report.build_report_sections(payload), "summary")
@@ -419,7 +676,7 @@ def test_unbound_or_unverified_official_stock_profile_is_not_used(
             "classification_verified": True, "classification_observed_date": "2026-10-15",
             "source_route": "official_sector_features"}}
     payload["report_context"]["stock_profile"][field] = value
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         key: [] for key in ("summary", "technical", "fundamentals", "flows", "context", "data_notes")})
     original = copy.deepcopy(payload)
     text = section_text(report.build_report_sections(payload), "summary")
@@ -438,7 +695,7 @@ def test_compact_context_points_render_declared_fields_without_guessing(payload,
             {"route_id": "global_market_history", "records": [{"symbol": "^SOX", "date": "2026-10-15", "type": "",
                 "field": "close", "value": 6789.25, "unit": "points", "observation_role": "latest"}]},
         ], "statuses": []}
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         key: [] for key in ("summary", "technical", "fundamentals", "flows", "context", "data_notes")})
     original = copy.deepcopy(payload)
     sections = report.build_report_sections(payload)
@@ -458,7 +715,7 @@ def test_normalized_revenue_uses_original_month_and_does_not_promote_older_point
             {"date": "2026-10-12", "period_end": "2026-10-12", "entity_id": "2330", "type": "", "field": "revenue",
              "value": 900, "unit": "TWD", "revenue_year": 2026, "revenue_month": 8, "observation_role": "previous"},
         ]}], "statuses": []}
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         key: [] for key in ("summary", "technical", "fundamentals", "flows", "context", "data_notes")})
     sections = report.build_report_sections(payload)
     latest = next(table for section in sections if section["id"] == "fundamentals"
@@ -481,7 +738,7 @@ def test_unverified_target_date_is_disclosed_once_without_hiding_other_unverifie
     payload["prediction"]["target_date_status"] = "unverified_future_calendar"
     payload["report_context"] = {"schema": "single-stock-report-context-v1", "stock_id": "2330", "asof": payload["asof"],
                                  "sources": [], "statuses": []}
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         "summary": [], "technical": [], "fundamentals": [], "flows": [], "context": [],
         "data_notes": ["目標交易日尚未驗證，未以平日推算日期。",
                        "營業現金流量的期間口徑未核實，未比較獲利與現金實現程度。"]})
@@ -497,7 +754,7 @@ def test_insights_cannot_bypass_existing_model_estimate_binding_checks(payload, 
     payload.pop("model_binding")
     payload["report_context"] = {"schema": "single-stock-report-context-v1", "stock_id": "2330", "asof": payload["asof"],
                                  "sources": [], "statuses": []}
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         "summary": ["模型上漲機率58.00%與預估報酬-1.23%。"], "technical": [], "fundamentals": [],
         "flows": [], "context": [], "data_notes": []})
     text = section_text(report.build_report_sections(payload), "summary")
@@ -531,26 +788,29 @@ def test_whole_route_partial_and_not_selected_are_not_individual_stock_gaps(payl
     assert "20.5" in text
 
 
-def test_comparison_bridge_uses_analysis_pin_and_reuses_horizons(payload, monkeypatch, tmp_path):
-    comparison_bridge._pinned_block.cache_clear()
+def test_comparison_bridge_uses_analysis_pin_without_cross_job_reuse(payload, monkeypatch, tmp_path):
     calls = []
     def build(stocks, signal, **kwargs):
         calls.append((stocks, signal, kwargs))
         return {"2330": {"schema": "stock-report-comparison-v1", "metrics": [], "notes": []}}
-    monkeypatch.setattr(comparison_bridge, "_engine", lambda: SimpleNamespace(build_comparisons=build))
+    monkeypatch.setattr(comparison_bridge, "_engine", lambda: SimpleNamespace(
+        build_comparisons=build, SINGLE_STOCK_POLICY="single-stock-comparison-v2"))
     monkeypatch.setattr(comparison_bridge, "_comparison_temp_root", lambda: tmp_path)
+    monkeypatch.setattr(comparison_bridge, "_cache_environment", lambda: None)
     first, second = copy.deepcopy(payload), copy.deepcopy(payload)
     first.pop("report_comparison", None)
     second.pop("report_comparison", None)
     second["horizon_sessions"] = 63
     prediction = copy.deepcopy(first["prediction"])
     comparison_bridge.attach_report_comparison(first)
-    comparison_bridge.attach_report_comparison(second)
     assert len(calls) == 1
-    assert calls[0] == (["2330"], "2026-10-16", {"head_sha": "b" * 64,
-                       "use_verified_projection": True, "consumer_temp_root": tmp_path})
-    assert first["prediction"] == prediction
-    comparison_bridge._pinned_block.cache_clear()
+    comparison_bridge.attach_report_comparison(second)
+    expected = (["2330"], "2026-10-16", {"head_sha": "b" * 64, "use_verified_projection": True,
+                "consumer_temp_root": tmp_path,
+                "single_stock_cutoff": datetime.fromisoformat("2026-10-16T23:59:59.999999+08:00"),
+                "single_stock_clock": stock_report_analysis.report_publication_evidence})
+    assert calls == [expected, expected]
+    assert first["prediction"] == second["prediction"] == prediction
 
 
 def test_comparison_bridge_new_pin_also_opts_in(payload, monkeypatch, tmp_path):
@@ -558,12 +818,16 @@ def test_comparison_bridge_new_pin_also_opts_in(payload, monkeypatch, tmp_path):
     def build(stocks, signal, **kwargs):
         calls.append(kwargs)
         return {"2330": {"schema": "stock-report-comparison-v1", "metrics": [], "notes": []}}
-    monkeypatch.setattr(comparison_bridge, "_engine", lambda: SimpleNamespace(build_comparisons=build))
+    monkeypatch.setattr(comparison_bridge, "_engine", lambda: SimpleNamespace(
+        build_comparisons=build, SINGLE_STOCK_POLICY="single-stock-comparison-v2"))
     monkeypatch.setattr(comparison_bridge, "analysis_head", lambda payload: None)
     monkeypatch.setattr(comparison_bridge, "_comparison_temp_root", lambda: tmp_path)
+    monkeypatch.setattr(comparison_bridge, "_cache_environment", lambda: None)
     payload.pop("report_comparison", None)
     comparison_bridge.attach_report_comparison(payload)
-    assert calls == [{"head_sha": None, "use_verified_projection": True, "consumer_temp_root": tmp_path}]
+    assert calls == [{"head_sha": None, "use_verified_projection": True, "consumer_temp_root": tmp_path,
+                      "single_stock_cutoff": datetime.fromisoformat("2026-10-16T23:59:59.999999+08:00"),
+                      "single_stock_clock": stock_report_analysis.report_publication_evidence}]
 
 
 def test_comparison_bridge_temp_uses_single_runtime_boundary(monkeypatch, tmp_path):
@@ -578,7 +842,6 @@ def test_comparison_bridge_temp_uses_single_runtime_boundary(monkeypatch, tmp_pa
 
 
 def test_missing_comparison_engine_retains_context_and_prediction(payload, monkeypatch):
-    comparison_bridge._pinned_block.cache_clear()
     def missing():
         raise ImportError("optional engine unavailable")
     monkeypatch.setattr(comparison_bridge, "_engine", missing)
@@ -690,6 +953,76 @@ def test_formal_payload_title_boundary_and_no_pointer_reads(formal_payload, cont
     assert "activation-20261017" not in text
 
 
+def _h1_used_block(payload, **changes):
+    return {"schema": report.PREOPEN_H1_SCHEMA, "status": "used",
+            "stock_id": payload["stock"]["stock_id"], "p_up": 0.61, "exp_ret": 0.012,
+            "signal_date": payload["asof"], "target_date": payload["target_session_date"],
+            "target_date_consistent": True, "fallback_label": "單股已啟用選定模型", **changes}
+
+
+@pytest.mark.parametrize("dates", [
+    {"target_date": "2026-10-20"},
+    {"target_date_consistent": False, "target_date": "2026-10-20"},
+    {"signal_date": "2026-10-15"},
+])
+def test_h1_inconsistent_used_is_not_primary_or_publishable(formal_payload, content_converter, tmp_path, dates):
+    formal_payload["preopen_h1"] = _h1_used_block(formal_payload, **dates)
+    before = copy.deepcopy(formal_payload)
+    summary = report.build_report_sections(formal_payload)[0]
+    assert len(summary["tables"]) == 1
+    assert dict(summary["tables"][0]["rows"])["目標交易日收盤"] == "2026-10-19"
+    assert "61.00%" not in section_text([summary])
+    assert any("日期提醒" in paragraph for paragraph in summary["paragraphs"])
+    assert not any("備援對照表的" in paragraph for paragraph in summary["paragraphs"])
+    output = tmp_path / "unused"
+    with pytest.raises(report.CandidateReportError) as caught:
+        report.write_candidate_report(formal_payload, output)
+    assert caught.value.code == "preopen_date_mismatch"
+    assert formal_payload == before and not output.exists()
+
+
+def test_h1_stale_fallback_notice_and_matching_primary_are_distinct(formal_payload, content_converter):
+    formal_payload["preopen_h1"] = _h1_used_block(formal_payload)
+    matching = report.build_report_sections(formal_payload)[0]
+    assert "主要顯示" in matching["tables"][0]["title"]
+    assert "61.00%" in section_text([matching])
+    notice = "開盤前版原目標日 2026-10-16，本報告目標日 2026-10-19，本次改用單股已啟用選定模型"
+    formal_payload["preopen_h1"] = {
+        **formal_payload["preopen_h1"], "status": "fallback", "notice": notice,
+        "reason_zh": "快照日期不符", "target_date": "2026-10-16", "target_date_consistent": False,
+    }
+    fallback = report.build_report_sections(formal_payload)[0]
+    assert len(fallback["tables"]) == 1 and "單股已啟用選定模型" in fallback["tables"][0]["title"]
+    assert notice in section_text([fallback])
+    visible = section_text([fallback])
+    assert all(term not in visible for term in ("61.00%", "主要顯示", "備援對照表的"))
+
+
+def test_h1_historical_primary_with_wrong_target_is_not_revalidated(
+        formal_payload, content_converter, monkeypatch, tmp_path):
+    payload = formal_payload
+    payload["preopen_h1"] = _h1_used_block(payload, target_date="2026-10-16", signal_date="2026-10-15",
+                                          target_date_consistent=False)
+    historical = report.build_report_sections(payload)
+    historical[0]["tables"].insert(0, report._table("H1 開盤前版預測（主要顯示）", ["項目", "內容"], [
+        ["訊號日至目標日", "2026-10-15 收盤至 2026-10-16 收盤"],
+        ["上漲機率（校準後）", "61.00%"],
+    ]))
+    path = tmp_path / "historical.pdf"
+    path.write_bytes(b"Existing report fixture")
+    sidecar = {"schema": report._BUNDLE_V1, "payload": payload, "sections": historical,
+               "payload_sha256": report._digest(payload), "sections_sha256": report._digest(historical),
+               "pdf": report._file_info(path)}
+    sidecar_path = path.with_suffix(".json")
+    sidecar_path.write_bytes(report._json_bytes(sidecar))
+    before = path.read_bytes(), sidecar_path.read_bytes()
+    monkeypatch.setattr(report, "_inspect_structure", lambda *args: pytest.fail("Stale primary cannot be accepted"))
+    result = report.validate_candidate_report(payload, path)
+    assert not result["valid"] and not result["deliverable"]
+    assert result["errors"][0]["code"] == "preopen_date_mismatch"
+    assert (path.read_bytes(), sidecar_path.read_bytes()) == before
+
+
 @pytest.mark.parametrize("location", ["payload", "binding"])
 def test_preactivation_audit_is_not_described_as_activated(formal_payload, content_converter, location):
     target = formal_payload if location == "payload" else formal_payload["deployment_binding"]
@@ -768,6 +1101,8 @@ def test_bundle_paths_flags_and_complete_payload_preserved(payload, formal_paylo
     item["limitations"].append("完整限制原文留在附件，不因精簡正文刪除。")
     original = copy.deepcopy(item)
     monkeypatch.setattr(report, "_load_fonts", lambda: SimpleNamespace(check=lambda texts: None))
+    # The bridge now always rebuilds the comparison block from Central, which this offline test must not read.
+    monkeypatch.setattr(report, "attach_report_comparison", lambda payload: None)
     # Central QA may itself live beneath a candidates directory; path policy has separate tests above.
     monkeypatch.setattr(report, "_check_output_path", lambda *args: None)
     monkeypatch.setattr(report, "_render_pdf", lambda path, *args: path.write_bytes(b"mock preflight fixture, not a PDF"))
@@ -957,6 +1292,25 @@ def test_undated_company_profile_moves_to_summary_and_undated_numbers_stay_json(
     assert payload == before
 
 
+def test_shared_technical_selection_rejects_wrong_stock_date_and_conflicts(payload):
+    payload["feature_values"] = [
+        {"name": "return_5", "value": 1, "unit": "percent", "asof": payload["asof"]},
+        {"name": "return_5", "value": 9, "unit": "percent", "stock_id": "9999"},
+        {"name": "return_5", "value": 9, "unit": "percent", "asof": payload["asof"], "date": "2026-10-15"},
+        {"name": "return_20", "value": 0.1, "unit": "ratio"},
+        {"name": "return_20", "value": 0.2, "unit": "ratio"},
+        {"name": "return_60", "value": 0.2, "unit": "ratio", "data_date": "invalid"},
+        {"name": "volume_ratio_20", "value": 1.2, "unit": "custom"},
+    ]
+    before = copy.deepcopy(payload)
+    assert report.select_report_technical_features(payload) == {
+        "return_5": (1.0, "percent"), "volume_ratio_20": (1.2, "custom"),
+    }
+    rows, notes = report._technical_summary(payload, {"dates": []})
+    assert rows == [["近 5 日報酬", "1%"], ["20 日量比", "1.2"]]
+    assert notes == [] and payload == before
+
+
 def test_unknown_units_show_raw_values_with_one_table_note_and_sidecar_diagnostics(payload, content_converter):
     sources = [{"route_id": "finmind_financial_statements", "records": [
         {"date": "2026-06-30", "type": "Revenue", "value": 1270380250000},
@@ -1059,7 +1413,7 @@ def test_new_technical_insights_replace_covered_legacy_sentence_but_keep_real_wa
     insights = ["收盤100，5筆均價100、20筆均價100、60筆均價100；收盤等於上述均價。",
                 "既有5日報酬+2.30%、20日-1.23%、60日+10.00%，短中期方向不同。",
                 "20日量比0.52倍，量能低於20日基準。", "既有20日波動指標2.01%、60日2.68%，短窗口波動較低。"]
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         "summary": [], "technical": insights, "fundamentals": [], "flows": [], "context": [], "data_notes": []})
     real_summary = report._technical_summary
     warning = "訊號日價格有衝突，未以任一筆補值。"
@@ -1090,7 +1444,7 @@ def test_partial_technical_insights_do_not_hide_uncovered_legacy_description(pay
     asof = date.fromisoformat(payload["asof"])
     payload["price_history"] = [{"date": (asof - timedelta(days=59 - i)).isoformat(), "close": 100,
                                  "volume": 1000, "price_basis": "adjusted"} for i in range(60)]
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         "summary": [], "technical": ["20日波動指標2.01%，短窗口波動較低。"], "fundamentals": [],
         "flows": [], "context": [], "data_notes": []})
     technical = next(s for s in report.build_report_sections(payload) if s["id"] == "technical")
@@ -1137,6 +1491,30 @@ def test_technical_features_must_match_stock_date_and_declared_scale(payload, co
     assert rows["近 5 日報酬"] == "2.3%"
     assert "近 20 日報酬" not in rows and "近 60 日報酬" not in rows
     assert rows["20 日量比"] == "1.10 倍" and "20 日量比高於 1 倍" in "".join(technical["paragraphs"])
+
+    insights = report.build_report_insights(
+        payload, select_report_technical_features=report.select_report_technical_features)
+    prose = "\n".join(insights["technical"])
+    assert "20日量比1.1倍" in prose
+    assert not any(text in prose for text in ("既有5日報酬", "20日+50", "60日+60", "230.00%"))
+
+    payload["feature_values"].extend([
+        {"name": "return_20", "value": -0.0123, "unit": "比例",
+         "stock_id": payload["stock"]["stock_id"], "date": payload["asof"]},
+        {"name": "volatility_20", "value": 0.0201, "unit": "比例"},
+        {"name": "volatility_60", "value": 0.0268, "unit": "比例"},
+    ])
+    payload["report_context"] = {"schema": "single-stock-report-context-v1", "stock_id": payload["stock"]["stock_id"],
+                                 "asof": payload["asof"], "sources": [], "statuses": []}
+    technical = next(section for section in report.build_report_sections(payload) if section["id"] == "technical")
+    rows = dict(technical["tables"][0]["rows"])
+    assert rows["近 5 日報酬"] == "2.3%" and rows["近 20 日報酬"] == "-1.23%"
+    assert "短期反彈與中期回落並存" in "".join(technical["paragraphs"])
+    prose = "\n".join(report.build_report_insights(
+        payload, select_report_technical_features=report.select_report_technical_features)["technical"])
+    assert "既有5日報酬+2.30%、20日-1.23%" in prose
+    assert "20日波動指標2.01%、60日2.68%，短窗口波動較低" in prose
+    assert "60日+" not in prose and "230.00%" not in prose
 
 
 def test_technical_insights_drop_numbers_only_when_the_table_shows_the_same_value():
@@ -1273,7 +1651,7 @@ def test_context_machine_counts_stay_in_evidence_but_conflicts_and_dates_remain_
             {"route_id": "official_finance_reporting_deadline", "metadata_only": True, "records": [
                 {"date": "2026-10-16", "stock_id": "2330", "status": "NOT_DUE", "deadline": 20261114, "period_id": 202603}]},
         ], "statuses": []}
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         "summary": [], "technical": [], "fundamentals": [], "flows": [], "context": [],
         "data_notes": ["真正缺口：本股現金流缺同口徑基期，未比較盈餘現金實現程度。"]})
     original = copy.deepcopy(payload)
@@ -1322,7 +1700,7 @@ def test_grouped_data_notes_do_not_repeat_summary_disclosures_or_common_cautions
     payload["report_comparison"]["metrics"] = [{"id": "valuation_per", "source_route": "finmind_per", "current_value": 20.5,
         "unit": "倍", "項目": "本益比", "資料期間": "20261016", "本期值": "20.5（倍）", "比較": "正值歷史250筆；位置45.0%",
         "解讀": "固定警語", "資料日期": "20261016"}]
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         "summary": [], "technical": [], "fundamentals": [], "flows": [], "context": [], "data_notes": [
             "單位與比較口徑：金額與數量保留原始單位，不作跨來源換算或占比；財報期間口徑未核實，累計不當單季。",
             "真正缺口：營業現金流缺去年同口徑基期，未比較盈餘現金實現程度。",
@@ -1559,7 +1937,7 @@ def test_insight_paragraphs_reserve_heading_and_first_row_without_creating_pdf(
     payload["report_context"] = {"schema": "single-stock-report-context-v1", "stock_id": "2330",
         "asof": payload["asof"], "sources": copy.deepcopy(payload["analysis_context"]["sources"]), "statuses": []}
     explanation = "外資近五日轉為買超，但近二十日仍為賣超，短期回補尚未改變較長期間的賣超格局。"
-    monkeypatch.setattr(report, "build_report_insights", lambda item: {
+    monkeypatch.setattr(report, "build_report_insights", lambda item, *, select_report_technical_features: {
         "summary": [], "technical": [], "fundamentals": [], "flows": [explanation] * 3,
         "context": [], "data_notes": []})
     sections = report.build_report_sections(payload)
@@ -1607,6 +1985,102 @@ def test_validator_no_optional_pdf_parser_requirement(payload, content_converter
     sidecar["payload"]["stock"]["stock_id"] = "9999"
     path.with_suffix(".json").write_text(json.dumps(sidecar, ensure_ascii=False), encoding="utf-8")
     assert report.validate_candidate_report(payload, path)["valid"] is False
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("selected", 1), ("legacy", 0), ("candidate", 0), ("other_consumer", 0), ("preactivation", 0),
+])
+def test_pdf_page_compression_requires_active_formal_single_read_only(
+        formal_payload, monkeypatch, tmp_path, case, expected):
+    pytest.importorskip("reportlab")
+    from reportlab.platypus import SimpleDocTemplate
+
+    formal_payload.update(storage_policy=report._READ_ONLY_STORAGE_POLICY, deployment_status="active")
+    if case == "legacy":
+        formal_payload.pop("storage_policy")
+    elif case == "candidate":
+        formal_payload["schema"] = report.SCHEMA
+    elif case == "other_consumer":
+        formal_payload["deployment_binding"]["consumer_id"] = "other"
+    elif case == "preactivation":
+        formal_payload["deployment_status"] = "preactivation_audit"
+    settings = []
+    monkeypatch.setattr(SimpleDocTemplate, "build", lambda doc, *a, **kw: settings.append(doc.pageCompression))
+    font = SimpleNamespace(primary="Helvetica", runs=lambda text, bold=False: iter([("Helvetica", str(text))]))
+    path = tmp_path / "no_file.pdf"
+    report._render_pdf(path, formal_payload, [], font)
+    assert settings == [expected] and not path.exists()
+
+
+def _fixture_page_instructions(path, *, compressed):
+    # Read these ReportLab fixtures by their classic xref and stream lengths, not by scanning binary streams.
+    pdf = path.read_bytes()
+    xref = int(re.search(rb"startxref\s+(\d+)\s+%%EOF\s*\Z", pdf)[1])
+    table = pdf[xref:]
+    header = re.match(rb"xref\s+0\s+(\d+)\s*\n", table)
+    records = table[header.end():].splitlines()[:int(header[1])]
+    indexed = sorted((int(line.split()[0]), ref) for ref, line in enumerate(records) if line.split()[2] == b"n")
+    objects = {ref: pdf[start:end] for (start, ref), (end, _) in zip(indexed, [*indexed[1:], (xref, None)])}
+    contents = []
+    for obj in objects.values():
+        if not re.search(rb"/Type\s*/Page\b", obj.split(b"\nstream\n", 1)[0]):
+            continue
+        content_ref = int(re.search(rb"/Contents\s+(\d+)\s+0\s+R", obj)[1])
+        dictionary, marker, stream = objects[content_ref].partition(b"\nstream\n")
+        assert marker
+        length = int(re.search(rb"/Length\s+(\d+)\b", dictionary)[1])
+        assert stream[length:].startswith(b"endstream")
+        data = stream[:length]
+        if compressed:
+            assert b"/Filter" in dictionary and b"/FlateDecode" in dictionary
+            if b"/ASCII85Decode" in dictionary:
+                data = base64.a85decode(data, adobe=True)
+            data = zlib.decompress(data)
+        else:
+            assert b"/Filter" not in dictionary
+        contents.append(data)
+    assert contents and all(contents)
+    return contents
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires the production Windows embedded CJK fonts")
+def test_formal_pdf_page_compression_is_lossless_and_independently_valid(formal_payload, monkeypatch, tmp_path):
+    pytest.importorskip("reportlab")
+    formal_payload.update(storage_policy=report._READ_ONLY_STORAGE_POLICY, deployment_status="active")
+    asof = date.fromisoformat(formal_payload["asof"])
+    formal_payload["price_history"] = [
+        {"date": (asof - timedelta(days=offset)).isoformat(), "close": 110 - offset / 10,
+         "volume": 2000 - offset * 10, "price_basis": "adjusted"} for offset in range(89, -1, -1)
+    ]
+    sections = report.build_report_sections(formal_payload)
+    fonts = report._load_fonts()
+    fonts.check([report._report_title(formal_payload), *report._visible_strings(sections)])
+    with TemporaryDirectory(prefix="pdf-page-streams-", dir=tmp_path) as temporary:
+        plain, packed = (Path(temporary) / name for name in ("plain.pdf", "packed.pdf"))
+        with monkeypatch.context() as uncompressed_render:
+            uncompressed_render.setattr(report, "_read_only_storage", lambda payload: False)
+            report._render_pdf(plain, formal_payload, sections, fonts)
+        report._render_pdf(packed, formal_payload, sections, fonts)
+        validations = []
+        for pdf in (plain, packed):
+            sidecar = {"schema": report._BUNDLE_V1, "payload": formal_payload, "sections": sections,
+                       "payload_sha256": report._digest(formal_payload), "sections_sha256": report._digest(sections),
+                       "pdf": report._file_info(pdf)}
+            pdf.with_suffix(".json").write_bytes(report._json_bytes(sidecar))
+            checked = report.validate_candidate_report(formal_payload, pdf)
+            assert checked["valid"] and not checked["deliverable"], checked
+            assert checked["language_preflight"] == checked["glyph_coverage"] == "passed"
+            assert checked["pdf_structure"]["classic_xref_verified"]
+            validations.append(checked)
+
+        assert validations[0]["pdf_structure"] == validations[1]["pdf_structure"]
+        assert validations[0]["sections_sha256"] == validations[1]["sections_sha256"]
+        assert validations[0]["text_extraction"] == validations[1]["text_extraction"]
+        uncompressed = _fixture_page_instructions(plain, compressed=False)
+        assert len(uncompressed) == validations[0]["pdf_structure"]["pages"]
+        assert _fixture_page_instructions(packed, compressed=True) == uncompressed
+        original_size, packed_size = plain.stat().st_size, packed.stat().st_size
+        assert original_size - packed_size >= 4096 and packed_size * 100 <= original_size * 95
 
 
 def test_truncated_pdf_structure_rejected(tmp_path):
@@ -2136,6 +2610,34 @@ def test_report_parsed_evidence_reuse_rejects_tamper_after_preparation(
     assert caught.value.details["validation"]["errors"][0]["code"] == "evidence_sha256_mismatch"
     assert len(evidence_parses) == 1 and report._PARSED_EVIDENCE.get() is None
     assert not list((tmp_path / "reports").glob("candidate_*"))
+
+
+def test_public_writer_does_not_join_private_paired_evidence_operation(descriptor_payload, tmp_path, monkeypatch):
+    payload, model_path = descriptor_payload
+    monkeypatch.setattr(report, "attach_report_comparison", lambda *args: None)
+    monkeypatch.setattr(report, "_load_fonts", lambda: SimpleNamespace(check=lambda texts: None))
+    monkeypatch.setattr(report, "_render_pdf", lambda path, *args: path.write_bytes(b"fixture"))
+    monkeypatch.setattr(report, "build_report_sections", lambda *args: [])
+    monkeypatch.setattr(report, "_inspect_structure", lambda *args: {"pages": 1})
+    monkeypatch.setattr(report, "_extract_if_available", lambda *args: {"status": "fixture"})
+    actual_prepare = report._prepare_report_payload
+    writer_scopes = []
+
+    def observe(*args):
+        writer_scopes.append(report._PARSED_EVIDENCE.get())
+        return actual_prepare(*args)
+
+    monkeypatch.setattr(report, "_prepare_report_payload", observe)
+    with report._parsed_evidence_operation(paired=True):
+        ambient = report._PARSED_EVIDENCE.get()
+        original, _ = report._stable_json(model_path)
+        for _ in range(2):
+            assert report.write_candidate_report(payload, tmp_path / "reports")["valid"] is True
+            assert report._PARSED_EVIDENCE.get() is ambient
+            assert report._stable_json(model_path)[0] is original
+        assert writer_scopes[0] is not writer_scopes[1]
+        assert all(scope is not ambient and scope == {} for scope in writer_scopes)
+    assert report._PARSED_EVIDENCE.get() is report._SELECTED_CONTEXTS.get() is None
 
 
 @pytest.mark.parametrize("value", list(report._KINDS))

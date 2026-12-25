@@ -44,6 +44,9 @@ def _isolated_preopen_root(tmp_path, monkeypatch):
     root = tmp_path / "preopen_absent"
     monkeypatch.setenv("STOCK_DAILY_PREOPEN_ROOT", str(root))
     monkeypatch.delenv("TOP10_MODEL_SOURCE", raising=False)
+    # 區間模型（預估最高／最低價，range_source.py）一律指向不存在的路徑：測試不讀 MIX 的程式與正式模型。
+    monkeypatch.setenv("TOP10_RANGE_HEAD_MODULE", str(tmp_path / "range_head_absent.py"))
+    monkeypatch.setenv("TOP10_RANGE_HEAD_ROOT", str(tmp_path / "range_head_absent"))
     return root
 
 

@@ -50,7 +50,7 @@ def test_market_sessions_rejects_a_market_predicted_after_its_own_asof(loaded_sc
     scope = loaded_scope()
     predicted = _predicted(scope, model)
     predicted.loc[predicted.market.eq("TPEX"), "session_date"] = D
-    with pytest.raises(RuntimeError, match="C0_market_base_session_differs_from_market_asof:TPEX"):
+    with pytest.raises(RuntimeError, match="C0_feature_after_market_asof:TPEX"):
         app.market_sessions(predicted, scope["asof_by_market"], scope["asof"])
 
 

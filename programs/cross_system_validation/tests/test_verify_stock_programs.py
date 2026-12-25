@@ -138,7 +138,7 @@ def _definition(**action_overrides: object) -> dict[str, object]:
             "dont_stop_on_idle_end": True,
         },
         "publication_contract": {
-            "source": "D:\\TWStockData\\program_data\\mix\\reports\\LATEST_C0_RUN.json",
+            "source": "D:\\TWStockData\\report\\MIX\\LATEST_C0_RUN.json",
             "required_pointer_schema": "mix-stock-daily-c0-current-report-v1",
             "required_status": "limited_baseline_effect_unverified",
             "required_official": True,
@@ -745,6 +745,21 @@ class SchedulerTests(unittest.TestCase):
         self.assertIsNone(component["pass"])
         self.assertFalse(component["blocking"])
         self.assertIn("schedule_registered_but_disabled", {item["code"] for item in component["warnings"]})
+        self.assertEqual(component["mismatches"], [])
+
+    def test_disabled_task_with_other_settings_lists_them_without_blocking(self) -> None:
+        # The retired 08:00 task really starts at 08:15 and keeps its settings after it is disabled.
+        def component(state: str, enabled: str) -> dict[str, object]:
+            build_scheduler_fixture(self.root, tasks=[{"task_name": verifier.MIX_TASK_NAME, "task_path": "\\", "state": state, "xml": _task_xml(start="2026-10-12T08:15:00", enabled=enabled)}])
+            return verifier._retained_scheduler_component(self.paths, self.query())
+
+        blocked = component("Ready", "true")
+        self.assertEqual((blocked["status"], blocked["reason"], blocked["mismatches"]), ("blocked", "schedule_task_definition_mismatch", ["trigger_start_time"]))
+        for state, enabled in (("Disabled", "true"), ("Ready", "false")):
+            with self.subTest(state=state, enabled=enabled):
+                disabled = component(state, enabled)
+                self.assertEqual((disabled["status"], disabled["reason"]), ("warning", "schedule_registered_but_disabled"))
+                self.assertEqual((disabled["blocking"], disabled["pass"], disabled["mismatches"]), (False, None, ["trigger_start_time"]))
 
     def test_invalid_definition_and_unavailable_query_are_blocked(self) -> None:
         build_scheduler_fixture(self.root, definition=_definition(arguments="/c RUN_SEND_LATEST_REPORT.cmd"))
@@ -812,6 +827,24 @@ class MitakeAndSingleStockTests(unittest.TestCase):
         self.assertEqual(component["latest_report"]["horizon"], 63)
         self.assertIn("single_c0_report_not_verified", {item["code"] for item in component["warnings"]})
 
+    def test_formal_root_is_the_current_report_folder(self) -> None:
+        self.assertEqual(verifier._retained_paths()["single_c0_reports_root"], Path(r"D:\TWStockData\report\個股分析\c0"))
+
+    def test_moved_report_keeps_its_sealed_legacy_path(self) -> None:
+        legacy = self.root / "legacy" / "c0"
+        files = write_single_report(legacy, _single_doc("2330", 1, verification={"status": "verified"}))
+        self.reports.mkdir(parents=True)
+        for path in files.values():
+            path.replace(self.reports / path.name)
+        self.assertEqual(verifier._retained_single_component(self.paths)["reason"], "single_c0_report_path_mismatch")
+        with mock.patch.multiple(verifier, SINGLE_C0_REPORTS_ROOT=self.reports, SINGLE_C0_LEGACY_REPORTS_ROOT=legacy):
+            component = verifier._retained_single_component(self.paths)
+        self.assertEqual(component["status"], "pass", component.get("reason"))
+        # Any other recorded folder is still refused.
+        with mock.patch.multiple(verifier, SINGLE_C0_REPORTS_ROOT=self.reports, SINGLE_C0_LEGACY_REPORTS_ROOT=self.root / "other"):
+            component = verifier._retained_single_component(self.paths)
+        self.assertEqual(component["reason"], "single_c0_report_path_mismatch")
+
     def test_retired_latest_manifest_is_not_read(self) -> None:
         _write_json(self.reports.parent / "latest_report_manifest.json", {"schema": "tw_stock.single_stock.latest_report_manifest_v3"})
         self.assertEqual(verifier._retained_single_component(self.paths)["reason"], "single_c0_no_report_yet")
@@ -868,14 +901,21 @@ class MitakeAndSingleStockTests(unittest.TestCase):
         for key in ("prediction", "prob_up", "expected_return"):
             doc.pop(key)
         doc.update({"report_class": "c0_no_estimate_data_time_only", "estimate_status": "no_estimate", "verification": {"status": "not_applicable_no_estimate"}})
-        files = write_single_report(self.reports, doc)
-        component = verifier._retained_single_component(self.paths)
-        self.assertEqual(component["status"], "pass", component.get("reason"))
-        files["json"].unlink()
-        files["pdf"].unlink()
-        doc["prob_up"] = 0.5
-        write_single_report(self.reports, doc)
-        self.assertEqual(verifier._retained_single_component(self.paths)["reason"], "single_c0_no_estimate_report_carries_estimate")
+        # The writer keeps the empty estimate keys; a row without a prediction only explains why there is none.
+        written = {"prob_up": None, "expected_return": None, "prediction": None}
+        for extra in ({}, written, dict(written, prediction={"prediction_status": "unavailable"})):
+            with self.subTest(accepted=extra):
+                files = write_single_report(self.reports, dict(doc, **extra))
+                component = verifier._retained_single_component(self.paths)
+                self.assertEqual(component["status"], "pass", component.get("reason"))
+                files["json"].unlink()
+                files["pdf"].unlink()
+        for extra in ({"prob_up": 0.5}, {"expected_return": 0.0}, {"prediction": {"prediction_status": "predicted"}}):
+            with self.subTest(rejected=extra):
+                files = write_single_report(self.reports, {**doc, **written, **extra})
+                self.assertEqual(verifier._retained_single_component(self.paths)["reason"], "single_c0_no_estimate_report_carries_estimate")
+                files["json"].unlink()
+                files["pdf"].unlink()
 
     def test_verification_integrity_failure_is_blocked(self) -> None:
         write_single_report(self.reports, _single_doc("2330", 1, verification={"status": "failed", "integrity_error": True}))
@@ -1122,7 +1162,7 @@ class MixC0PointerTests(unittest.TestCase):
         self.assertEqual(verifier.MIX_C0_POINTER_NAME, "LATEST_C0_RUN.json")
         self.assertFalse(hasattr(verifier, "MIX_LATEST_PRODUCTION_POINTER_NAME"))
         self.assertFalse(hasattr(verifier, "MIX_LATEST_REPORT_POINTER_NAME"))
-        self.assertEqual(verifier._retained_paths()["mix_c0_pointer"], Path(r"D:\TWStockData\program_data\mix\reports\LATEST_C0_RUN.json"))
+        self.assertEqual(verifier._retained_paths()["mix_c0_pointer"], Path(r"D:\TWStockData\report\MIX\LATEST_C0_RUN.json"))
 
     def test_valid_current_report_passes_and_shows_data_time(self) -> None:
         build_c0_fixture(self.reports)
@@ -1368,6 +1408,22 @@ class MixC0DeliveryEvidenceTests(unittest.TestCase):
         self.assertTrue(evidence["pass"], evidence.get("reason"))
         self.assertEqual(evidence["fingerprint"], fingerprint)
         self.assertEqual(evidence["message_counts"], {"summary": 1, "document": 4})
+
+    def test_current_sender_excel_only_receipt_passes(self) -> None:
+        build_c0_fixture(self.reports)
+        fingerprint = write_delivery_state(self.reports, self.state_path)
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        entry = state["deliveries"][fingerprint]
+        entry["messages"] = [
+            message for message in entry["messages"]
+            if message["key"].startswith(("summary:", "MIX C0 excel:"))
+        ]
+        entry["sent_items"] = [message["key"] for message in entry["messages"]]
+        _write_json(self.state_path, state)
+
+        evidence = self.evidence()
+        self.assertTrue(evidence["pass"], evidence.get("reason"))
+        self.assertEqual(evidence["message_counts"], {"summary": 1, "document": 1})
 
     def test_missing_state_is_not_yet_delivered_warning(self) -> None:
         build_c0_fixture(self.reports)
