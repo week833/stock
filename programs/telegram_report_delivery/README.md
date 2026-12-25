@@ -9,8 +9,8 @@ MIX C0 pointer `D:\TWStockData\report\MIX\LATEST_C0_RUN.json` 及其 manifest �
 `telegram_report_sender.py` 只保留 `--configure`／`--check` 憑證工具，`RUN_SEND_LATEST_REPORT.cmd`
 改為轉呼叫 `RUN_SEND_MIX_REPORT.cmd`。
 
-中央 runtime 位置：`D:\TWStockData\services\telegram\data`（狀態與鎖定）、`logs`（傳送與 Bot
-日誌）、`service_logs`（WinSW service 日誌）。個股工作輸出在
+中央 runtime 位置：`D:\TWStockData\services\telegram\data`（狀態與鎖定）、`logs`（MIX 傳送日誌；Bot
+不寫日誌檔）、`service_logs`（WinSW service 日誌）。個股工作輸出在
 `D:\TWStockData\report\Telegram個股\<job_id>`，其中 `早期` 是唯讀封存。
 
 日期一律 `YYYYMMDD`：Telegram 訊息、caption、日誌時間與命令列說明顯示的日期都是 8 位數字；
@@ -23,7 +23,7 @@ MIX C0 pointer `D:\TWStockData\report\MIX\LATEST_C0_RUN.json` 及其 manifest �
 | 用途 | 入口 |
 |---|---|
 | 設定並驗證 Token / Chat ID | `CONFIGURE_TELEGRAM_DELIVERY.cmd` |
-| 檢查既有 Telegram 設定 | `CHECK_TELEGRAM_DELIVERY.cmd` |
+| 檢查既有 Telegram 設定（只連線確認，不傳送報告） | `CHECK_TELEGRAM_DELIVERY.cmd` |
 | 手動傳送 current MIX C0 報告 | `RUN_SEND_MIX_REPORT.cmd`（`08_傳送MIX正式報告.cmd` 與相容名稱 `RUN_SEND_LATEST_REPORT.cmd` 都轉呼叫它） |
 | 檢視 MIX 星期一至五 08:00 排程定義（唯讀） | `SHOW_MIX_WEEKDAY_0800_TASK.cmd` |
 | 安裝／驗證 MIX 星期一至五 08:00 排程 | `INSTALL_MIX_WEEKDAY_0800_TASK.cmd` |
@@ -61,8 +61,9 @@ H1 開盤前版的訊號日（2026-11-01 裁示：舊資料不阻擋報告發布
 資料日（未來資料），或較舊卻沒有沿用標示與註記，視為報告不一致而停止。
 
 精確交接：同時指定 `--expected-run-id`、`--expected-manifest-sha256` 與 `--expected-asof` 時，只寄出完全相符的
-那一份全市場報告（必須有 Excel、未指定股票代號）；不符即以 exit 4 結束、不等待，且不能搭配 `--force` 或
-`--check-telegram`。使用開盤前 A（`selected_surface`）的報告，manifest 必須同時帶
+那一份全市場報告；run_id、manifest SHA-256 或資料日不符就以 exit 4 結束、不等待。給了 `--expected-run-id` 或
+`--expected-manifest-sha256` 卻沒有三個一起給、報告沒有 Excel、報告限定了股票代號，或搭配 `--force`／
+`--check-telegram` 時，以 exit 2 結束；只給 `--expected-asof` 不算精確交接，照上述一般流程處理。使用開盤前 A（`selected_surface`）的報告，manifest 必須同時帶
 `h1_selected_forecast` 與 `h1_selected_lineage`。
 
 ## 設定
@@ -175,12 +176,12 @@ H1 與 H63 的目標都是訊號收盤至同市場第 H 個官方交易日收盤
 
 名稱精準命中唯一股票時直接分析；多檔或只有模糊結果時只列出候選代碼，不會自行猜測。
 工作採單工佇列，狀態保存在 `D:\TWStockData\services\telegram\data\stock_command_state.json`；
-分析輸出、行程日誌與 PDF 位於 `D:\TWStockData\report\Telegram個股\<job_id>`，完成後
-自動傳回 Telegram。登入自啟排程名稱是
+報告 PDF、JSON 與傳送回執 `telegram_delivery.json` 位於 `D:\TWStockData\report\Telegram個股\<job_id>`，完成後
+自動傳回 Telegram；分析過程的暫存日誌在分析結束時刪除，失敗時只把錯誤摘要寫進狀態檔。登入自啟排程名稱是
 `D-Stock Telegram Stock Command Bot`，使用隱藏的 `pythonw.exe` 執行，不需要保持 CMD 視窗開啟，
 同時只允許一個監聽行程。服務 heartbeat 保存在
-`D:\TWStockData\services\telegram\data\stock_command_bot.heartbeat.json`，錯誤與 traceback 會寫入
-`D:\TWStockData\services\telegram\logs\stock_command_bot_YYYYMM.log`；WinSW service 日誌位於
+`D:\TWStockData\services\telegram\data\stock_command_bot.heartbeat.json`；Bot 的錯誤只記在 heartbeat 的 `lastError`
+與狀態檔內該工作的 `error`，不另寫日誌檔（`logs` 只有 MIX 傳送日誌 `telegram_delivery_YYYYMM.log`）；WinSW service 日誌位於
 `D:\TWStockData\services\telegram\service_logs`。狀態檢查會顯示 `ListenerHealth`、`ListenerReadiness`、
 heartbeat 年齡、實際 PID、listener executable/command line 的比對與存取狀態及目前 `nextUpdateId`；若可讀的
 `D:\stock\.venv\Scripts\python.exe`（登入排程則為同一 venv 的 `pythonw.exe`）或 listener 路徑不一致，
@@ -188,13 +189,17 @@ heartbeat 年齡、實際 PID、listener executable/command line 的比對與存
 process command line 或 executable path，會標記為 `unavailable_due_to_access`；只要服務、owner PID、
 PID 建立時間、heartbeat 仍一致且 heartbeat 新鮮，會以 `ListenerHealth=running` 表示存活，
 不把不可讀欄位誤判為 stopped。`DiskSourceSHA256` 與 heartbeat 的 `LoadedSourceSHA256` 不一致時，
-會標記 `SourceStatus=stale_source`、`ListenerReadiness=restart_required` 並以非零退出，
-必須重啟服務後才算 `ListenerReadiness=ready`。
+會標記 `SourceStatus=stale_source`、`ListenerReadiness=restart_required` 並發出警告，但仍以 exit 0 結束；
+必須重啟服務後才算 `ListenerReadiness=ready`。SHA 證據缺失或格式錯誤則以 exit 2 結束。
 
-Bot 只接受 current C0 H1／H63 報告（`report_schema_version` 與期限必須相符）。估計報告的 caption
-顯示訊號收盤日與到期日、資料時間（緊接在訊號日之後，不會被 caption 長度截掉）、上漲機率與預估報酬、
-方法與校準狀態、比較方向率（低於 60% 時加註不可視為可靠預測）、模型與需求版本及來源狀態；來源 PARTIAL
-時另行標示。「無法估計」報告（`c0_no_estimate_data_time_only`）也會傳送，caption 列出原因、該股最後價格日、
+Bot 接受兩種報告，期限都必須與請求相符：單股選定模型報告（`single-stock-selected-formal-report-v1`）與 current C0 報告
+（`report_schema_version`）；工作開始時綁定的是選定模型，就不接受 C0 報告。估計報告的 caption
+顯示訊號收盤日與到期日（選定模型的 H1 報告寫「資料日」與「目標日」）、資料時間（緊接在訊號日之後，不會被 caption 長度截掉）、
+上漲機率與預估報酬、最多兩行歷史比較與未驗證事項；C0 報告的比較方向率低於 60% 時加註不可視為可靠預測，
+來源不完整（PARTIAL）時另行標示。選定模型的 H63 報告帶有 U7 區塊時，改顯示三個月相對強弱：跑贏同期多數股票的機率
+（不是上漲機率）與三個月報酬 80% 區間（不是預測報酬），目標只寫「之後第63個交易日收盤」；U7 不可用或暫停顯示時只列原因、
+不列數字。模型與需求版本、校準狀態不列在 caption：PDF 附件只列機率校準狀態（U7 報告沒有這一列），版本記在本機報告
+資料夾的 JSON。「無法估計」報告（`c0_no_estimate_data_time_only`）也會傳送，caption 列出原因、該股最後價格日、
 分析資料日與資料時間，不含估計值。工作執行期間若已有較新資料，caption 會註明本報告仍使用工作開始時的資料。
 
 H1 報告（C0 與單股選定模型兩種格式）帶有封存的 `preopen_h1` 區塊時（`single-stock-preopen-h1-v1`，由
@@ -208,7 +213,7 @@ H1 報告（C0 與單股選定模型兩種格式）帶有封存的 `preopen_h1` 
 其他名稱或格式不符（`meta.recipe` 不是 `{"name": ...}`）只顯示「開盤前版配方「名稱」未知，不顯示保留期驗證數字」。
 「隔日開盤買進 Top10」的括號說明依配方與數字正負（為負／約為零／為正），不再固定寫「為負」。
 所有 caption（含 H63 與不帶區塊的報告）不重複列同一資訊：訊號收盤日與資料時間同一天時併成一行；「目標」行只在
-C0 為主要顯示時出現；未驗證與低於 60% 的提醒併成一句；「C0 基準屬簡單基準」只在 C0 為主要顯示時出現；原因代碼只在
+C0 為主要顯示時出現；未驗證與低於 60% 的提醒併成一句；「簡單基準可能產生相同結果」只在 C0 為主要顯示時出現；原因代碼只在
 查不到中文說明時附上；無法估計時分析資料日與資料時間併成一行；前一晚美股狀態正常時不再加寫「收盤已納入」。
 H63 U7 caption 的 U7 訊號日只在和資料日不同（沿用較舊 U7 快照）時另列，回退時資料日與資料時間同一天也併成一行。
 報告封存的開盤前版區塊沿用較舊快照時（改版前產生的報告），「沿用較舊快照」警示一定保留一次，但不重複 caption 已寫的
@@ -241,9 +246,9 @@ owner/heartbeat PID 一致、新鮮 heartbeat、目前 loaded source SHA 與磁�
 
 `RUN_TELEGRAM_COMMAND_BOT_E2E.cmd` 與 `telegram_command_bot_e2e.py` 驗的是舊的 `three_month`／
 `tomorrow_open` 流程與 central receipt lineage，已隨 C0 改版移除，不再提供。對應的舊測試保留在
-`tests\_retired\`（不執行）。delivery ledger
-`D:\TWStockData\services\telegram\data\stock_command_bot.delivery.jsonl` 仍會記錄每次傳送的
-message id、檔案 hash／size、C0 binding、讀取時間與版本標籤，不保存 Token、Chat ID、原始回覆或 caption。
+`tests\_retired\`（不執行）。每次傳送的 message id、檔案 hash／size、模型與資料版本、讀取時間與版本標籤，記在 PDF 旁的
+`telegram_delivery.json`，不保存 Token、Chat ID、原始回覆或 caption；舊的
+`D:\TWStockData\services\telegram\data\stock_command_bot.delivery.jsonl` 不再寫入，只是歷史紀錄。
 
 ## 登出後持續執行
 

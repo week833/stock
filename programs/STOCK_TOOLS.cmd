@@ -23,11 +23,11 @@ echo( [新版研究分析]
 echo( N. 新版次日Top10研究分析
 echo(
 echo( [正式執行]
-echo( 1. MIX ALL 每日正式分析（Excel/PDF及三竹再製同步）
+echo( 1. MIX ALL 每日正式分析（Excel／HTML 報告）
 echo( 2. D-Stock 單股 H63 三個月相對強弱（訊號收盤至第63個交易日收盤）
 echo( 3. D-Stock 單股 H1 收盤估計（訊號收盤至下一個交易日收盤；預設開盤前版）
 echo( A. Central 中央市場資料手動更新（Central owner；僅手動，會連網寫入）
-echo( S. 獨立 Workflow Scheduler（Central→MIX→三竹編排）
+echo( S. 舊版 v1 Workflow Scheduler（Central→MIX→三竹；現行排程是 Windows 工作排程器）
 echo(
 echo( [Telegram]
 echo( T1. 啟動 Telegram 個股查詢 Bot
@@ -275,7 +275,7 @@ call :print_path "D-Stock 單股 H63 三個月相對強弱" "%PROGRAMS_ROOT%sing
 call :print_path "D-Stock 單股 H1 收盤估計" "%PROGRAMS_ROOT%single_stock_analysis\tools\RUN_SINGLE_STOCK_TOMORROW_OPEN.cmd"
 call :print_path "Central owner 手動更新（正式流程不自動呼叫）" "%CENTRAL_ROOT%\一鍵更新.cmd"
 call :print_path "MIX ALL 每日正式分析" "%MIX_ROOT%\02_MIX_ALL正式報告.cmd"
-call :print_path "獨立 Workflow Scheduler" "%SCHEDULER_ROOT%\RUN_WORKFLOW_SCHEDULER.cmd"
+call :print_path "舊版 v1 Workflow Scheduler" "%SCHEDULER_ROOT%\RUN_WORKFLOW_SCHEDULER.cmd"
 echo(
 echo( [Telegram 一鍵入口]
 call :print_path "Telegram 個股 Bot" "%PROGRAMS_ROOT%telegram_report_delivery\RUN_COMMAND_BOT.cmd"

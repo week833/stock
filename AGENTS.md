@@ -15,8 +15,8 @@
 - 變更架構或流程時，查 `docs\decisions\README.md` 與相關 ADR。
 - 判定整體正式驗收或可發布性時，查 `D:\TWStockData\services\acceptance\latest.json`。
 
-以上資料只提供治理與證據索引；中央 receipt、正式報告 manifest、模型校正歷史及
-既有領域紀錄仍是各自的權威來源。Acceptance 缺失、`fail` 或 `blocked` 時不得宣稱
+以上資料只提供治理與證據索引；中央發布指標 `_metadata\stock_data_current.json`、正式報告
+manifest 或封存、模型校正歷史及既有領域紀錄仍是各自的權威來源。Acceptance 缺失、`fail` 或 `blocked` 時不得宣稱
 整體系統已完成或可發布。
 
 ## 現行固定入口
@@ -36,10 +36,12 @@
 | 固定程式路徑驗證 | `D:\stock\programs\VERIFY_STABLE_PROGRAM_PATHS.cmd` |
 | 保留程式與支援契約測試 | `D:\stock\programs\RUN_ALL_TESTS.cmd` |
 | 環境與研究來源管理 | `D:\stock\programs\environment_setup\STOCK_SETUP_MANAGER.cmd` |
-| Central→MIX 工作流編排 | `D:\TWStockData\services\workflow_scheduler\RUN_WORKFLOW_SCHEDULER.cmd` |
+| 每日排程定義（Windows 工作排程器） | `D:\stock\programs\shared\preopen_schedule\PREOPEN_SCHEDULE_DEFINITION.json` |
+| 每日 H63 排程定義（07:20） | `D:\stock\programs\shared\h63_xs_schedule\H63_XS_SCHEDULE_DEFINITION.json` |
+| 舊版 v1 工作流（Central→MIX→三竹，非現行排程） | `D:\TWStockData\services\workflow_scheduler\RUN_WORKFLOW_SCHEDULER.cmd` |
 
 前三個全市場／中央相關入口的責任不同：MIX 產生全市場分析，Central 只由 owner
-管理共用資料，工作流排程位於 `D:\TWStockData`；D-stock 不再提供舊全市場 runner。
+管理共用資料，舊版 v1 工作流位於 `D:\TWStockData`；D-stock 不再提供舊全市場 runner。
 
 ## 不可破壞的契約
 
@@ -67,7 +69,8 @@
 - 舊 `D:\stock\programs\full_market_analysis` 已退役且不在現行目錄中；全市場分析
   入口一律使用 `D:\MIX All`。
 - 舊 `D:\stock\programs\daily_analysis_scheduler` 已退役且不在現行目錄中；現行
-  工作流由 `D:\TWStockData\services\workflow_scheduler` 管理。
+  每日流程由 Windows 工作排程器執行，定義在 `programs\shared\preopen_schedule` 與
+  `programs\shared\h63_xs_schedule`（H63）。
 - 舊 `programs\shared\UPDATE_GLOBAL_MARKETS.cmd` 已移出現行路徑，不得重新加入選單、
   manifest 或排程。
 - 舊日誌 `D:\stock\logs\daily_analysis_scheduler` 與舊隔離區

@@ -59,8 +59,9 @@ D:\stock\programs\STOCK_TOOLS.cmd
   `stock_h63_xs_reader.py` 唯讀取用，快照不可用或落後超過 5 個平日時只顯示原因、
   不顯示數字。排程定義在 `programs\shared\h63_xs_schedule`，註冊需
   `-Register -ConfirmRegister`。
-- `programs\telegram_report_delivery` 只傳送已驗證的既有報告，不改寫分析結果；個股查詢
-  的工作輸出在 `D:\TWStockData\report\Telegram個股`。
+- `programs\telegram_report_delivery`：MIX 傳送只寄已驗證的既有報告；個股 Bot 依查詢執行
+  單股分析，驗證後才傳送 PDF，兩者都不改寫分析結果。個股查詢的工作輸出在
+  `D:\TWStockData\report\Telegram個股`。
 - `programs\environment_setup` 管理根目錄 Python 環境與 Windows 使用者環境變數；
   `sources` 只保存外部研究來源的分類說明，現行工具不 clone 或更新
   `D:\stock\GitHub\repos`。`D:\stock\GitHub`、`D:\stock\GPTlogic` 只作研究或

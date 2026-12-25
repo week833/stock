@@ -1101,6 +1101,8 @@ def test_bundle_paths_flags_and_complete_payload_preserved(payload, formal_paylo
     item["limitations"].append("完整限制原文留在附件，不因精簡正文刪除。")
     original = copy.deepcopy(item)
     monkeypatch.setattr(report, "_load_fonts", lambda: SimpleNamespace(check=lambda texts: None))
+    # The bridge now always rebuilds the comparison block from Central, which this offline test must not read.
+    monkeypatch.setattr(report, "attach_report_comparison", lambda payload: None)
     # Central QA may itself live beneath a candidates directory; path policy has separate tests above.
     monkeypatch.setattr(report, "_check_output_path", lambda *args: None)
     monkeypatch.setattr(report, "_render_pdf", lambda path, *args: path.write_bytes(b"mock preflight fixture, not a PDF"))

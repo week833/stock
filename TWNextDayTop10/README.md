@@ -12,7 +12,7 @@ H1 顯示改用「開盤前版」（HGB，含前一晚美股），C0 保留為�
 - `preopen`：必須使用開盤前版；不可用時在 C0 前瞻帳冊寫入前即失敗（較舊或目標日不同只註記，不失敗）。
 - `c0`：強制舊行為，不讀取快照。
 
-開盤前版啟用時：每檔 probability／expected_return 改為 p_up／exp_ret；ranking_status 為 `preopen_model_ranking`，ranking_policy 為 `probability_return_profit_desc_v1`：依上漲機率→預估漲幅→每張預估獲利由高到低排列，三項同分時依市場、股票代碼。每張預估獲利以 1,000 股計，用資料日未還原收盤價與預估漲幅估算，未扣手續費與稅。Top10 取可交易母體（20 日均成交金額 ≥ 2,000 萬且收盤 ≥ 10）的前 10 名，全部股票用同一排序列出，快照外的 C0 補充列另列於後；每列保留快照原名次（source_rank／source_rank_tradable）與 C0 數值（c0_probability／c0_expected_return）。HTML、Excel、JSON payload 與 manifest 顯示模型來源、快照說明、前一晚美股收漲／未收漲／未知（不再判定建議日；沿用較舊快照或目標日不同時註明「以快照目標日計」）與必要揭露（文字依快照配方，見下節）；payload 與 manifest 含 `model_source`、`preopen_meta`（run_id、model_sha256、snapshot_sha256；快照有 `recipe` 時一併保留）。本 .venv 沒有 pyarrow／fastparquet 時，以既有相依 duckdb 解碼 parquet（仍由共用 reader 驗證雜湊、欄位與數值）。
+開盤前版啟用時：每檔 probability／expected_return 改為 p_up／exp_ret；ranking_status 為 `preopen_model_ranking`，ranking_policy 為 `probability_return_profit_desc_v1`：依上漲機率→預估漲幅→每張預估獲利由高到低排列，三項同分時依市場、股票代碼。每張預估獲利以 1,000 股計，用資料日未還原收盤價與預估漲幅估算，未扣手續費與稅。Top10 取可交易母體（20 日均成交金額 ≥ 2,000 萬、收盤 ≥ 10，且訊號日漲幅未達 9.5%）的前 10 名，全部股票用同一排序列出，快照外的 C0 補充列另列於後；每列保留快照原名次（source_rank／source_rank_tradable）與 C0 數值（c0_probability／c0_expected_return）。HTML、Excel、JSON payload 與 manifest 顯示模型來源、快照說明、前一晚美股收漲／未收漲／未知（不再判定建議日；沿用較舊快照或目標日不同時註明「以快照目標日計」）與必要揭露（文字依快照配方，見下節）；payload 與 manifest 含 `model_source`、`preopen_meta`（run_id、model_sha256、snapshot_sha256；快照有 `recipe` 時一併保留）。本 .venv 沒有 pyarrow／fastparquet 時，以既有相依 duckdb 解碼 parquet（仍由共用 reader 驗證雜湊、欄位與數值）。
 
 ### 必要揭露依快照配方（2026-10-21 起）
 

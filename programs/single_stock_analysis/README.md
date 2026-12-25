@@ -11,7 +11,7 @@
 
 ## 日期格式
 
-日期一律 YYYYMMDD（8 位數字，例如 20261002）：PDF、主控台與「資料時間」行顯示的日期都是 YYYYMMDD，日期時間顯示為 `YYYYMMDD HH:MM:SS`（台北時間），共用輔助模組是 `shared\date_format.py`。報告 JSON 的機器欄位（例如 `latest_data_date`、`target_session_date`、`data_time`）維持 YYYY-MM-DD；讀取時兩種寫法都接受，並以日期值比較。
+日期一律 YYYYMMDD（8 位數字，例如 20261002）：PDF、主控台與「資料時間」行顯示的日期都是 YYYYMMDD，日期時間顯示為 `YYYYMMDD HH:MM:SS`（台北時間）；例外是選定模型的 H1 報告與 `legacy` 顯示的 H63 報告，PDF 內的日期仍是 YYYY-MM-DD。共用輔助模組是 `shared\date_format.py`。報告 JSON 的機器欄位（例如 `latest_data_date`、`target_session_date`、`data_time`）維持 YYYY-MM-DD；讀取時兩種寫法都接受，並以日期值比較。
 
 ## Python 環境
 
@@ -25,8 +25,9 @@
 - 資料：一次執行只 pin 一次已發布 head（`D:\TWStockData\shared_market_data`），解析股票與讀取面板都使用同一個 context；讀取途中快照改變（`c0_analysis_snapshot_changed`）會停止。
 - `--pinned-head-sha256 <sha>`：使用呼叫端（例如 Telegram Bot 工作開始時）pin 的 immutable head `_manifests\<sha>.json`。該 head 已不存在時改用目前 head，並記 `pinned_head_unavailable_used_current` 標籤；檔案存在但內容 hash 不符仍視為竄改並停止。
 - 只分析目前已驗證的上市櫃普通股（current identity 的正向紀錄）；ETF、ETN 與分類未知的代號不會被解析成可分析標的，會以「需要恰好一檔目前普通股」停止。
-- 輸出：`D:\TWStockData\report\個股分析\c0\c0_<代號>_h<H>_<時間>.pdf` 與同名 `.json`（`--output-dir` 可改；位置定義在 `shared\single_stock_report_paths.py`，不接受唯讀封存 `D:\TWStockData\report\Telegram個股\早期`）。快取與狀態仍在 `D:\TWStockData\program_data\dstock_single`。先寫 PDF，再寫封存的 JSON，之後執行 `validate_c0_estimate`，驗證結果寫回 JSON 的 `verification`。
-- 主控台最後印出一行「資料時間」與 `PDF：`、`JSON：` 兩行實際路徑（Telegram Bot 只依這兩行取檔）。
+- 輸出（C0 路徑）：`D:\TWStockData\report\個股分析\c0\c0_<代號>_h<H>_<時間>.pdf` 與同名 `.json`、`.html`（歷史比較預覽）（`--output-dir` 可改；位置定義在 `shared\single_stock_report_paths.py`，不接受唯讀封存 `D:\TWStockData\report\Telegram個股\早期`）。快取與狀態仍在 `D:\TWStockData\program_data\dstock_single`。先寫 PDF，再寫封存的 JSON，之後執行 `validate_c0_estimate`，驗證結果寫回 JSON 的 `verification`。
+- 輸出（選定模型路徑）：同一預設資料夾下的 `single_stock_<代號>_H<H>_<32 位十六進位>\`，內含 `single_stock_<代號>_H<H>.pdf` 與同名 `.json`。先在暫存資料夾完成驗證才發布，完整驗證結果不寫回 JSON（JSON 的 `acceptance` 是產檔時的預檢紀錄，`deliverable` 固定為 `false`，不代表報告不可用）；`--output-dir` 只接受 `D:\TWStockData\report\個股分析`、`D:\TWStockData\report\Telegram個股`（`早期` 除外）與 `D:\TWStockData\program_data\dstock_single` 底下的位置。
+- 主控台最後印出 `PDF：`、`JSON：` 兩行實際路徑（Telegram Bot 只依這兩行取檔）；C0 路徑在它們之前另印一行「資料時間」。
 - `--resolve-stock`／`--resolve-only` 只解析股票，不產生報告；`--output-json` 寫出解析結果。
 
 ## H1 開盤前版（2026-10-18 起）
@@ -47,12 +48,12 @@
 - 選定模型正式路徑的 H63 報告改為顯示 U7 全市場快照中本股那一列：跑贏同期多數股票的機率（相對強弱，不是上漲機率）、相對偏強／中性／偏弱、合格母體排名、三個月報酬 80% 區間與固定揭露。選定模型原本的 H63 機器欄位仍留在 JSON，只供原驗證程式重現，不再顯示。C0 路徑（`--c0-model` 或沒有單股啟用指標時）不顯示 U7。
 - 只透過唯讀 API `D:\stock\programs\shared\stock_h63_xs_reader.py` 讀取（預設根目錄 `D:\TWStockData\program_data\stock_h63_xs`，測試可用 `STOCK_H63_XS_ROOT` 改寫）。實作在 `src\single_stock_h63_xs.py`；快照由 `D:\stock\programs\shared\RUN_H63_XS_DAILY.cmd` 產生。
 - 快照比本次分析資料日舊、但不超過 5 個平日時沿用並註記。超過 5 個平日、缺檔、驗證不符、訊號日晚於資料日、沒有本股或市場別不同時，報告只顯示原因、不顯示 H63 數字，也不改用選定模型的數字。
-- 來源開關：`--h63-source auto|xs|off|legacy`，未指定時依序讀環境變數 `DSTOCK_SINGLE_H63_SOURCE`、資料根 `config\display.json` 的 `mode`（只接受 `auto`、`off`、`legacy`），預設 `auto`。`xs` 不可用即停止（rc=2，不寫任何報告）；`off` 只顯示已暫停；`legacy` 回到改版前的 H63 顯示。候選研究模式（`--candidate-model`）不接受此參數。
+- 來源開關：`--h63-source auto|xs|off|legacy`，未指定時依序讀環境變數 `DSTOCK_SINGLE_H63_SOURCE`、資料根 `config\display.json` 的 `mode`（只接受 `auto`、`off`、`legacy`），預設 `auto`。`xs` 不可用即停止（rc=2，不寫 H63 報告；H1 與 H63 一起執行時，H1 報告可能已經寫出），C0 路徑不接受 `xs`；`off` 只顯示已暫停；`legacy` 回到改版前的 H63 顯示。候選研究模式（`--candidate-model`）不接受此參數。
 
 ## 版本標籤與資料時間（不阻擋）
 
-- 版本或綁定差異（模型、policy、adoption、head 在 pin 之後更新等）只記在 JSON 的 `version_labels`；PDF 顯示標籤數量與代碼，不停止分析。
-- 每份報告都有 `data_time`：分析資料日（各市場）、價格最新日、本股最後價格日、發布者宣告的發布時間（未驗證）、讀取時間、報告產生時間、模型訓練資料日與啟用時間。PDF 只列與分析資料日不同的各市場資料日與價格日期，以及模型訓練資料日；發布、讀取、報告產生與模型啟用時間只留在 JSON（Telegram caption 仍顯示發布與讀取時間）。資料非最新，或已驗證日曆之後的平日無法確認是否為交易日時，PDF 會明確標示。
+- 版本或綁定差異（模型、policy、adoption、head 在 pin 之後更新等）只記在 JSON 的 `version_labels`，不停止分析；C0 路徑的 PDF 另列差異的中文說明，代碼只留在 JSON。
+- C0 路徑的每份報告都有 `data_time`：分析資料日（各市場）、價格最新日、本股最後價格日、發布者宣告的發布時間（未驗證）、讀取時間、報告產生時間、模型訓練資料日與啟用時間。PDF 只列與分析資料日不同的各市場資料日與價格日期，以及模型訓練資料日；發布、讀取、報告產生與模型啟用時間只留在 JSON（Telegram caption 仍顯示發布與讀取時間）。資料非最新，或已驗證日曆之後的平日無法確認是否為交易日時，PDF 會明確標示。選定模型報告沒有 `data_time`：資料日記在 `asof`，產生時間記在 `generated_at`，快照身分記在 `snapshot_binding`。
 - 逐市場資料日：本股以自己市場的資料日（`asof_by_market`）建面板與估計。本股市場落後其他市場時，記 `stock_market_asof_lags_latest_market` 標籤並照常估計，不排除；其他市場非最新不會讓本股被標成非最新。
 - 分析資料日不晚於模型訓練資料日時標示「樣本內」（`in_sample_lookahead`），此估計不計入 forward 統計。
 - 無法估計（例如本股價格停在分析資料日之前、最近 253 個交易日價格不完整、日曆未驗證、模型未訓練此期限）時，照樣輸出 PDF／JSON（`report_class=c0_no_estimate_data_time_only`），列出原因與該股最後價格日，不含任何估計值。

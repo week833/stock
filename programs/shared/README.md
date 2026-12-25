@@ -6,8 +6,9 @@
 ## 資料 owner 與 refresh 邊界
 
 - 正式共用行情唯一由中央 owner `D:\TWStockData` 維護，canonical root 為
-  `D:\TWStockData\shared_market_data`，完整契約保留 48 routes。此資料夾的
-  reader／adapter 只能讀取中央 receipt 宣告的內容，不能自行建立或發布另一份資料。
+  `D:\TWStockData\shared_market_data`。此資料夾的 reader／adapter 只能讀取中央已發布的
+  head（`_metadata\stock_data_current.json`）、其 `_manifests`、`_objects`，以及已驗證的交易日曆 `_calendar`，
+  不能自行建立或發布另一份資料。
 - `stock_daily_contract.py`：單股、MIX、Top10 與 Telegram 共用的 C0 已發布輸入讀取、模型綁定與
   forward 橋接。版本／綁定差異只記 `version_labels`，報告帶 `data_time`（以實際讀到的資料時間為準）；
   各市場以自己的資料日與 253 日窗推論（`panel_by_market`、`predict_c0_by_market`），不排除落後市場。
@@ -30,7 +31,7 @@
   - 結算（settle）：逐列更新 `state\forward.sqlite3`，以已驗證日曆算出訊號日到目標日相隔幾個交易日。相隔 1 個為 `settled_h1`，只有這種列計分；相隔多個為 `settled_multi_session`，保留報酬但不計分；訊號日或目標日不是交易日為 `void_*`，不保留報酬；日曆或價格未到為 `pending`；價格來源缺收盤價的舊列為 `legacy_unverified`，保留舊值但不計分。預設只處理未結算的列，`--resettle` 重算全部；訊號日早於日曆窗口（約一年）的列無法重新核對，維持原狀。已驗證日曆不可用或價格檔讀取失敗時略過結算、保留原狀，原因寫入摘要的 `settle_skipped`。
   - 摘要 v2（`state\summary.json`，schema `tw-stock-preopen-forward-summary-v2`）：只計目標日開盤前發布的 `settled_h1` 列，分「最後可計分發布」與「最早可計分發布」兩種口徑，各有逐日表、依模型、依美股狀態與以日為單位的 90% 區間；未計分的列數列在 `excluded`。計分日少於 21 天時標 `days_insufficient=true`。逐日表另存 `state\forward_daily.csv`。
 - H63 U7 三個月相對強弱（ADR-0009，供單股 H63 顯示）：
-  - `stock_h63_xs.py` 是產製端，指令有 supplement-build、train、predict、settle、review、daily、status、rollback。它只讀中央不可變 object，寫入 `D:\TWStockData\program_data\stock_h63_xs`（可用環境變數 `STOCK_H63_XS_ROOT` 改寫）。
+  - `stock_h63_xs.py` 是產製端，指令有 supplement-build、supplement-verify、train、predict、settle、review、daily、status、rollback。它只讀中央不可變 object，寫入 `D:\TWStockData\program_data\stock_h63_xs`（可用環境變數 `STOCK_H63_XS_ROOT` 改寫）。
   - `stock_h63_xs_core.py` 是純計算；`stock_h63_xs_data.py` 讀中央資料並拼接歷史價格補充檔；`stock_h63_xs_ledger.py` 管理寫一次、不可覆寫的前瞻紀錄與事先登記的檢討；`stock_h63_xs_reader.py` 是消費端的唯讀 API 與固定顯示文字；`stock_h63_xs_fixture.py` 只供測試。
   - `RUN_H63_XS_DAILY.cmd` 是每日入口，一次完成結算、到期才做的斜率重擬、當日全市場快照（同時是前瞻紀錄）與檢討；安排在 23:00 中央更新之後、次日 09:00 開盤之前。排程定義與註冊／移除工具在 `h63_xs_schedule`，註冊需 `-Register -ConfirmRegister`。
   - 檢討文字：正式資料根寫到 `D:\TWStockData\report\模型研究\H63\review_zh.txt`，其他資料根寫在自己的 `state\review_zh.txt`；指標檔都留在 `state`。
@@ -53,7 +54,7 @@
 ## 日期格式
 
 - 日期一律 `YYYYMMDD`（8 位數字）：命令列參數、提示、主控台、報告與 Telegram 顯示的日期都是
-  8 位數字；舊的 `YYYY-MM-DD` 仍可輸入。共用輔助模組是 `date_format.py`（`import date_format as cd`，
+  8 位數字；舊的 `YYYY-MM-DD` 仍可輸入。例外：單股選定模型的 H1 PDF 與 `legacy` H63 PDF 內的日期仍是 `YYYY-MM-DD`。共用輔助模組是 `date_format.py`（`import date_format as cd`，
   語意與收集資料工具 `app\date_format.py` 相同，測試在 `tests\test_date_format.py`）。
 - 讀取端兩種拼寫都收、比較用日期值；JSON 數字（例如 `20260105`）不是日期。已發布資料不改寫；
   機器欄位、快取／識別鍵與交給中央更新程式的 `--expected-asof`、環境變數交接維持 `YYYY-MM-DD`。

@@ -31,6 +31,9 @@ pwsh -NoProfile -File D:\stock\programs\maintenance\PLAN_CLEANUP.ps1 `
 
 ## 套用計畫
 
+目前 `APPLY_CLEANUP.ps1` 會拒絕 `PLAN_CLEANUP.ps1` 產生的每一份計畫，不會刪除任何檔案：計畫把 allowlist 寫在
+`allowlisted_roots`，套用端讀的卻是 `allowed_roots`。以下是套用端的設計流程。
+
 套用不會自動重試，也不接受模糊路徑或 glob。必須明確給出計畫及 `-ConfirmApply`：
 
 ```powershell

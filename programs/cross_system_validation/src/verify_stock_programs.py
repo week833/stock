@@ -1758,7 +1758,7 @@ def _retained_scheduler_component(paths: Mapping[str, Path], query: Mapping[str,
         return _blocked(result, "schedule_query_unavailable")
     matches = [task for task in query.get("tasks") or [] if isinstance(task, Mapping) and task.get("task_name") == MIX_TASK_NAME]
     if not matches:
-        warnings.append(_warning("schedule_not_registered", task_name=MIX_TASK_NAME, detail="MIX 08:00 排程尚未註冊；註冊另行處理（INSTALL_MIX_WEEKDAY_0800_TASK.ps1 -Register -ConfirmRegister），本工具不註冊"))
+        warnings.append(_warning("schedule_not_registered", task_name=MIX_TASK_NAME, detail="MIX 08:00 舊排程未註冊；07:40 MIX 工作以 -SendTelegram 直接傳送時不需要它，不必再註冊"))
         result.update({"status": "warning", "blocking": False, "pass": None, "registered": False, "reason": "schedule_not_registered"})
         return result
     if len(matches) != 1 or matches[0].get("task_path") != MIX_TASK_PATH:
