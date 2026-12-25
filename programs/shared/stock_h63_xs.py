@@ -236,6 +236,11 @@ def step_train(run: Run, *, kind: str, authorization_text: str, decided_at: Opti
     active = current_model(run.root)
     if active is not None and not force:
         first = pd.Timestamp(active["artifact"]["first_signal_date"])
+        if (active["pointer"].get("authorization") or {}).get("kind") == "rollback":
+            # count the 63 sessions from the rollback day: an older fit date would be due at once, and the next daily
+            # run would replace the model the user has just rolled back to
+            rolled_back = ledger.parse_utc(active["pointer"]["activated_at"]).astimezone(ledger.TAIPEI)
+            first = max(first, pd.Timestamp(rolled_back.date()))
         elapsed = int((run.sessions > first).sum())
         if elapsed < core.HORIZON:
             return {"status": "not_due", "sessions_since_fit": elapsed}
@@ -511,11 +516,17 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     if (artifact.get("recipe") or {}).get("frozen_sha256") != core.RECIPE_SHA256 or \
             core.slope_guard(artifact["slope"]["b"]) != "ok":
         raise CliError("h63xs_model_integrity", "recipe or guard", EXIT_INTEGRITY)
-    active = current_model(root)
+    out: Dict[str, Any] = {"status": "rolled_back"}
+    try:
+        active = current_model(root)
+        previous = active["pointer"]["model_sha256"] if active else None
+    except CliError as exc:  # a damaged active model is a reason to roll back, not to refuse
+        previous, out["previous_model_unreadable"] = None, str(exc)
     pointer = activate(root, args.to, artifact, authorization_record("rollback", args.authorization,
                                                                      args.decided_at, None),
-                       active["pointer"]["model_sha256"] if active else None, artifact.get("acceptance"))
-    print(json.dumps({"status": "rolled_back", "activation_id": pointer["activation_id"]}, indent=1))
+                       previous, artifact.get("acceptance"))
+    out["activation_id"] = pointer["activation_id"]
+    print(json.dumps(out, indent=1))
     return EXIT_OK
 
 

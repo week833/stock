@@ -266,6 +266,16 @@ def _unavailable(block, source, reason, detail="", meta=None):
     return _fallback(block, reason, detail, meta=meta)
 
 
+def _gate_text(gate, other_day):
+    """前一晚美股漲跌；快照較舊或目標日不同（other_day）時，漲跌屬於快照自己的目標日，本次不判定建議日。"""
+    if not isinstance(gate, bool):
+        return "前一晚美股漲跌未知"
+    text = "前一晚美股收漲" if gate else "前一晚美股未收漲"
+    if other_day:
+        return text + "（以快照目標日計，本次不判定建議日）"
+    return text + ("（建議日）" if gate else "（非建議日）")
+
+
 def build_h1_block(stock, expected_signal_date, *, source=None, root=None, base_label=C0_BASE_LABEL,
                    consumer="single_c0", base_target_date=None):
     """回傳本股的開盤前版 H1 區塊（status=used／fallback／disabled）。
@@ -341,8 +351,7 @@ def build_h1_block(stock, expected_signal_date, *, source=None, root=None, base_
         signal_close=_finite(row.get("signal_close")), feature_coverage=_finite(row.get("feature_coverage")),
         us_overnight_status=us.get("status"), us_overnight_status_zh=US_STATUS_ZH.get(us.get("status"), "美股狀態未知"),
         gate_us_up=gate if isinstance(gate, bool) else None,
-        gate_us_up_zh=("前一晚美股收漲（建議日）" if gate is True else
-                       "前一晚美股未收漲（非建議日）" if gate is False else "前一晚美股漲跌未知"),
+        gate_us_up_zh=_gate_text(gate, bool(target_note or meta.get("snapshot_note_zh"))),
         fixture=meta.get("fixture") is True,
         chips_note_zh=_chips_note(reader, meta),
         calendar_note_zh=meta.get("calendar_note_zh"), ledger_note_zh=meta.get("ledger_note_zh"),
@@ -392,7 +401,8 @@ def model_name_text(block):
 
 
 def us_overnight_text(block):
-    """報告「前一晚美股」一格：漲跌（建議日）；收盤已納入（ok）是常態不另寫，休市、缺漏等狀態照列。"""
+    """報告「前一晚美股」一格：漲跌（建議日；較舊快照或目標日不同時註明以快照目標日計）；收盤已納入（ok）是常態不另寫，
+    休市、缺漏等狀態照列。"""
     gate = str(block.get("gate_us_up_zh") or "前一晚美股漲跌未知")
     if block.get("us_overnight_status") == "ok":
         return gate

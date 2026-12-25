@@ -1147,6 +1147,41 @@ def test_settle_keeps_future_targets_pending(tmp_path):
     assert counts["unverified_future"] == 2 and counts[producer.STATUS_SETTLED_H1] == 1
 
 
+def test_resettle_keeps_rows_older_than_the_calendar_window(tmp_path):
+    """日曆只保留最近 253 個交易日：--resettle 遇到訊號日早於窗口的列無法重新核對，已結算的報酬維持原狀（不誤判成
+    非交易日而清空）；窗口內的列照舊重算，窗口內的非交易日照舊清空。"""
+    path = tmp_path / "calendar.json"
+    path.write_text(json.dumps(_v2_calendar_with_future("2026-11-12", ["2026-11-13"])), encoding="utf-8")
+    cal = producer.load_verified_calendar(path=path)
+    first, second = cal["all_sessions"][:2]
+    before = [(dt.date.fromisoformat(first) - dt.timedelta(days=n)).isoformat() for n in (8, 7, 1)]
+    con = producer.ledger(tmp_path / "root")
+    rows = [(before[0], before[1], "2330", 0.0123, 1, producer.STATUS_SETTLED_H1),
+            (before[2], first, "2330", -0.0045, 1, producer.STATUS_SETTLED_H1),
+            (before[0], before[1], "1234", None, None, producer.STATUS_PENDING),
+            (first, second, "2330", 0.5, 1, producer.STATUS_SETTLED_H1),
+            ("2026-11-07", "2026-11-09", "2330", 0.0777, 1, producer.STATUS_SETTLED_H1)]  # 2026-11-07 是星期六
+    for signal, target, stock, value, ahead, status in rows:
+        con.execute("INSERT INTO predictions (signal_date, target_date, stock_id, market, model_sha256, run_id, recorded_at, "
+                    "prospective, sessions_ahead, settlement_status, observed_return) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (signal, target, stock, "TWSE", "m" * 64, "run_" + signal, signal + "T23:17:00+00:00", 1, ahead,
+                     status, value))
+    con.commit()
+    prices = [("test_prices", {("2330", first): 100.0, ("2330", second): 101.0})]
+    query = "SELECT signal_date, stock_id, observed_return, sessions_ahead, settlement_status FROM predictions ORDER BY rowid"
+    producer.settle_rows(con, cal, prices)
+    assert con.execute(query).fetchall()[2] == (before[0], "1234", None, None, producer.STATUS_PENDING)
+    counts = producer.settle_rows(con, cal, prices, resettle=True)
+    got = con.execute(query).fetchall()
+    con.close()
+    assert got[:3] == [(before[0], "2330", 0.0123, 1, producer.STATUS_SETTLED_H1),
+                       (before[2], "2330", -0.0045, 1, producer.STATUS_SETTLED_H1),
+                       (before[0], "1234", None, None, producer.STATUS_PENDING)]
+    assert abs(got[3][2] - 0.01) < 1e-12 and got[3][3:] == (1, producer.STATUS_SETTLED_H1)
+    assert got[4][2:] == (None, None, producer.STATUS_VOID_SIGNAL)
+    assert counts["before_calendar"] == 3 and counts["cleared_value"] == 1 and counts["changed_value"] == 1
+
+
 def test_fixed_holiday_rules_and_precedence_over_exchange_closures(tmp_path):
     """固定假日規則：補假遇到假日再順延（2027-04-06）、次年元旦逢週六的 12/31 補假（2021-12-31、2027-12-31）；
     與上市 2027 年表核對。交易所公告休市日與固定假日重疊時（12-25、01-01）仍標固定假日。"""

@@ -350,6 +350,25 @@ def test_repeat_after_an_index_append_cut_mid_line(tmp_path, monkeypatch):
     assert json.loads(silent.latest.read_text(encoding="utf-8"))["indexed"] is False
 
 
+def test_next_record_after_a_cut_index_line_stays_readable(tmp_path, monkeypatch):
+    # 前一天的追加寫到半行（檔尾無換行）：隔天的紀錄另起一行，不和半行黏成一行而遺失；鏈照舊回報損壞的那一行
+    cut = ledger.Paths(tmp_path / "cut")
+    write_fixture(cut.root, signal_date="2026-10-15")
+    _cut_append(monkeypatch, cut.index, raises=True)
+    assert write_fixture(cut.root, signal_date="2026-10-16")["block"]["indexed"] is False
+    assert write_fixture(cut.root, signal_date="2026-10-19")["block"]["indexed"] is True
+    lines, chain = ledger.read_index(cut)
+    assert [line["decision_date"] for line in lines] == ["2026-10-15", "2026-10-19"]
+    assert chain == {"ok": False, "lines": 2, "broken_at": 2}
+    # 停在換行之前（行完整）：兩天都保留，鏈完整
+    whole = ledger.Paths(tmp_path / "whole")
+    write_fixture(whole.root, signal_date="2026-10-15")
+    whole.index.write_bytes(whole.index.read_bytes()[:-1])
+    write_fixture(whole.root, signal_date="2026-10-16")
+    lines, chain = ledger.read_index(whole)
+    assert [line["decision_date"] for line in lines] == ["2026-10-15", "2026-10-16"] and chain["ok"]
+
+
 def test_index_hash_chain_detects_edits(tmp_path):
     write_fixture(tmp_path, signal_date="2026-10-15")
     write_fixture(tmp_path, signal_date="2026-10-16")

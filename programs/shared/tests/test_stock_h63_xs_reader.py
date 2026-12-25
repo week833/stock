@@ -90,6 +90,15 @@ def test_every_reason_has_chinese_text_and_disclosure_is_versioned():
     assert "2026-" not in text  # people see YYYYMMDD
 
 
+@pytest.mark.parametrize("content", ["[]", "null", "3", '"x"', "{", "{}"])
+def test_unusable_forward_summary_is_ignored(tmp_path, content):
+    """摘要只是附加說明：內容不是物件或格式不符時當作沒有摘要，不讓整份 H63 報告失敗。"""
+    path = ledger.Paths(tmp_path).summary
+    path.parent.mkdir(parents=True)
+    path.write_text(content, encoding="utf-8")
+    assert reader.load_forward_summary(tmp_path) is None
+
+
 def test_forward_summary_is_optional(tmp_path):
     assert reader.load_forward_summary(tmp_path) is None
     write_fixture(tmp_path)

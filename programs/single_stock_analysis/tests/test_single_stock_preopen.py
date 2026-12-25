@@ -248,6 +248,19 @@ def test_stale_fallback_keeps_the_observed_recipe(snapshot_root):
     assert block["signal_date"] == "2026-10-15" and "沿用較舊快照" in block["snapshot_note_zh"]
 
 
+@pytest.mark.parametrize("gate,moved", [(True, "前一晚美股收漲"), (False, "前一晚美股未收漲"), (None, None)])
+@pytest.mark.parametrize("asof,base_target", [("2026-10-19", "2026-10-20"), ("2026-10-19", None), ("2026-10-16", "2026-10-20")],
+                         ids=["older", "older_target_unknown", "target_differs"])
+def test_gate_of_another_target_day_is_not_called_a_suggested_day(snapshot_root, gate, moved, asof, base_target):
+    """沿用較舊快照或目標日不同：快照的美股漲跌屬於快照自己的目標日，不得寫成本次的建議日；封存的原始值不變。"""
+    write_fixture(snapshot_root, signal_date="2026-10-16", target_date="2026-10-19", gate_us_up=gate)
+    block = preopen.build_h1_block(STOCK_6488, asof, base_target_date=base_target)
+    expected = moved + "（以快照目標日計，本次不判定建議日）" if moved else "前一晚美股漲跌未知"
+    assert block["status"] == "used" and block["gate_us_up"] is gate
+    assert block["gate_us_up_zh"] == expected and preopen.us_overnight_text(block) == expected
+    assert "建議日" not in preopen.describe_notes(block)
+
+
 def test_non_tradable_row_has_no_tradable_rank(snapshot_root):
     write_fixture(snapshot_root, signal_date="2026-10-16", stock_ids=["2330", "9999"], markets=["TWSE", "TWSE"])
     import pandas as pd
@@ -770,7 +783,7 @@ def test_preopen_rows_drop_repeated_describe_parts_but_keep_warnings(snapshot_ro
                   stale_routes=["finmind_margin"])
     block = preopen.build_h1_block(STOCK_6488, "2026-10-16", base_target_date="2026-10-20")
     rows = dict(single._preopen_rows(block))
-    assert rows["前一晚美股"] == "前一晚美股收漲（建議日）；前一晚美股收盤缺漏（以缺值推論，準確度可能下降）"
+    assert rows["前一晚美股"] == "前一晚美股收漲（以快照目標日計，本次不判定建議日）；前一晚美股收盤缺漏（以缺值推論，準確度可能下降）"
     assert rows["資料註記"] == "美股資料最新日期 20261016｜" + block["chips_note_zh"]
     assert "日期提醒" in rows
     assert block["describe"].endswith("｜模型 " + "f" * 12)  # 封存的 describe 原文不變，只在顯示時略過
@@ -921,7 +934,8 @@ def test_selected_h1_summary_lists_identity_and_dates_once(formal_payload, snaps
         main, backup, disclosure = (dict(table["rows"]) for table in summary["tables"])
         # 股票與市場移到主要表格；資料日與相同的目標日只在「訊號日至目標日」
         assert main["股票"].startswith("2330 ") and main["市場與產業"].startswith("上市市場")
-        assert main["前一晚美股"] == "前一晚美股收漲（建議日）" and "模型說明" not in main and "資料註記" not in main
+        assert main["前一晚美股"] == ("前一晚美股收漲（建議日）" if consistent else "前一晚美股收漲（以快照目標日計，本次不判定建議日）")
+        assert "模型說明" not in main and "資料註記" not in main
         assert not {"股票", "市場與產業", "資料日"} & set(backup)
         assert ("目標交易日收盤" in backup) is not consistent and ("日期提醒" in main) is not consistent
         # 預測目標（同一個收盤對收盤定義）只在必要揭露寫一次

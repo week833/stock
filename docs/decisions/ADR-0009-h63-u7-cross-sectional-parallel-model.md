@@ -80,7 +80,7 @@
 ## 回復方式
 
 - 立即（免重啟）：config\display.json 設為 {"mode": "off"}，H63 只顯示「已暫停」；設為 {"mode": "legacy"}，報告回到改版前（顯示 expanded_linear）。
-- 模型：stock_h63_xs.py rollback --to <前一版 sha> --authorization "<原文>"。
+- 模型：stock_h63_xs.py rollback --to <前一版 sha> --authorization "<原文>"。例行重擬的 63 個交易日從回復日重新起算；現行指標或模型檔損壞時也可回復到完好的前一版。
 - 程式：依 deploy\<UTC>\batch.json 以 before 副本還原（核對 SHA），再重啟 Bot；新檔移到 _retired（不刪除）。
 - 排程：REMOVE_H63_XS_SCHEDULE.ps1 -Remove -ConfirmRemove。
 - 資料根與帳本保留，不刪除。

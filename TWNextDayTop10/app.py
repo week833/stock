@@ -75,7 +75,7 @@ def predict(project=None, namespace_root=None, no_open=False, *, c0_model=None, 
     future_status = "verified_declared_session" if target is not None else "not_yet_verified"
     # 已驗證的下一交易日與開盤前版目標日不同時，沿用原目標日並加日期提醒（不回退、不失敗）。
     choice = preopen_source.confirm_target(choice, target)
-    print(choice.note(), flush=True)
+    print(choice.note(console=True), flush=True)
     statuses = {(row.market, row.stock_id): row.prediction_status for row in forecast.itertuples()}
     exclusions = {(str(item["market"]).upper(), str(item["stock_id"])): item["reason"]
                   for item in meta["c0_scope_coverage"]["excluded"]}

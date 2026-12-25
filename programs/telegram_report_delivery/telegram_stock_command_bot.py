@@ -2690,7 +2690,7 @@ class TelegramStockCommandBot:
         self.client.set_my_commands(
             [
                 {"command": "stock", "description": "H63 三個月相對強弱，例如 /stock 2330"},
-                {"command": "h63", "description": "第63市場交易日收盤估計，例如 /h63 2330"},
+                {"command": "h63", "description": "同 /stock，H63 三個月相對強弱，例如 /h63 2330"},
                 {"command": "h1", "description": "下一市場交易日收盤估計，例如 /h1 2330"},
                 {"command": "open", "description": "H1 收盤估計相容指令，例如 /open 2330"},
                 {"command": "tomorrow", "description": "H1 收盤估計相容指令，例如 /tomorrow 2330"},

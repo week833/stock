@@ -12,6 +12,7 @@ import importlib.util
 import math
 import os
 from pathlib import Path
+import re
 import sys
 
 import numpy as np
@@ -92,6 +93,11 @@ RECIPE_DISCLOSURES = {
                 "trading_effect": "開盤買進 Top10 保留期平均約為零（約 +0.01%／日）"},
 }
 TRADING_EFFECT_UNKNOWN = "開盤買進 Top10 保留期報酬未知（配方未知）"
+# 沿用較舊快照，或快照目標日與本報告日曆不同：美股漲跌屬於快照自己的目標日，本次不判定建議日（各配方共用）。
+GATE_OTHER_DAY = {
+    True: ("snapshot_target_only", "本次不判定建議日：前一晚美股收漲（以快照目標日計）"),
+    False: ("snapshot_target_only", "本次不判定建議日：前一晚美股未收漲（以快照目標日計）"),
+}
 RECIPE_NAME_SHOWN_MAX = 80
 REASON_TEXT = {
     "model_source_forced_c0": "依設定強制使用 C0（model source = c0），未讀取開盤前版",
@@ -179,11 +185,16 @@ def disclosure_record(meta=None):
             "recipe": entry["recipe"], "recipe_entry": entry["entry"], "trading_effect": entry["trading_effect"]}
 
 
-def gate_record(gate_us_up, meta=None):
-    """前一晚美股閘門；狀態碼不因配方改變，文字依快照配方（meta 省略時為 v1 原文）。"""
+def gate_record(gate_us_up, meta=None, *, other_day=False):
+    """前一晚美股閘門；狀態碼不因配方改變，文字依快照配方（meta 省略時為 v1 原文）。
+
+    other_day：快照較舊或目標日不同（PreopenChoice.gate_is_for_another_day）時不判定建議日。
+    """
     value = gate_us_up if gate_us_up in (True, False) else None
     code, label = disclosure_entry(meta)["gate"][value]
-    return {"gate_us_up": value, "code": code, "label": label, "recommended": value is True}
+    if other_day and value is not None:
+        code, label = GATE_OTHER_DAY[value]
+    return {"gate_us_up": value, "code": code, "label": label, "recommended": code == "recommended_day"}
 
 
 # ---------------------------------------------------------------- reader loading
@@ -283,6 +294,11 @@ class PreopenChoice:
     def meta(self):
         return dict(self.snapshot.meta) if self.snapshot is not None else None
 
+    @property
+    def gate_is_for_another_day(self):
+        """快照較舊，或目標日與本報告日曆不同：快照的前一晚美股不是本次目標日的前一晚。"""
+        return self.active and bool(self.target_note_zh or self.snapshot.meta.get("snapshot_note_zh"))
+
     def status_record(self):
         return {"requested_model_source": self.requested, "model_source_origin": self.origin,
                 "model_source": self.model_source, "status": self.status, "reason": self.reason,
@@ -308,10 +324,18 @@ class PreopenChoice:
                       model_label=_reader_label())
         return result
 
-    def note(self):
-        """報告醒目位置的一行說明。"""
+    def console_describe(self):
+        """主控台用的快照說明：不判定建議日時，「建議日／非建議日」改寫成與報告相同的閘門文字（原文仍留在報告資料）。"""
+        text = str(self.describe_text)
+        if self.gate_is_for_another_day:
+            label = gate_record(self.snapshot.meta.get("gate_us_up"), self.snapshot.meta, other_day=True)["label"]
+            text = re.sub(r"美股(?:收漲（建議日）|未收漲（非建議日）)(?=；|｜|$)", lambda _: label, text, count=1)
+        return text
+
+    def note(self, *, console=False):
+        """報告醒目位置的一行說明；console=True 為主控台顯示的版本。"""
         if self.active:
-            return "H1 模型來源：開盤前版（C0 保留為備援）｜" + str(self.describe_text)
+            return "H1 模型來源：開盤前版（C0 保留為備援）｜" + (self.console_describe() if console else str(self.describe_text))
         if self.status == "not_requested":
             return "H1 模型來源：C0（" + reason_text(self.reason) + "）"
         return ("開盤前版不可用（" + str(self.reason) + "：" + reason_text(self.reason) +
@@ -544,7 +568,8 @@ def report_fields(choice):
         "model_source_origin": choice.origin,
         "preopen_status": choice.status_record(),
         "preopen_meta": choice.preopen_meta(),
-        "preopen_gate": gate_record(meta.get("gate_us_up"), meta) if active else None,
+        "preopen_gate": gate_record(meta.get("gate_us_up"), meta, other_day=choice.gate_is_for_another_day)
+        if active else None,
         "model_source_note": choice.note(),
         "model_disclosure": disclosure_record(meta) if active else None,
     }
@@ -561,10 +586,10 @@ def check_summary(requested, origin, expected_signal_date, *, root=None):
                    model_source=("c0" if requested == "c0" else choice.model_source),
                    required_unavailable=requested == "preopen" and not choice.active,
                    preopen_meta=choice.preopen_meta(),
-                   gate=gate_record(choice.snapshot.meta.get("gate_us_up"), choice.snapshot.meta)
-                   if choice.active else None)
+                   gate=gate_record(choice.snapshot.meta.get("gate_us_up"), choice.snapshot.meta,
+                                    other_day=choice.gate_is_for_another_day) if choice.active else None)
     if choice.active:
-        line = "開盤前版快照可用：" + str(choice.describe_text)
+        line = "開盤前版快照可用：" + choice.console_describe()
         if requested == "c0":
             line += "（目前 model source = c0，執行時仍強制使用 C0）"
     else:

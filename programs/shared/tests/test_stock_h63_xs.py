@@ -1,7 +1,9 @@
 """Offline tests of the H63 U7 producer CLI (stock_h63_xs; ADR-0009): roots, activation, guards, calendar."""
 from __future__ import annotations
 
+import datetime as dt
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -81,6 +83,88 @@ def test_artifact_activation_and_rollback_are_append_only(tmp_path):
     assert reader.load_model(tmp_path)["pointer"]["model_sha256"] == first["model_sha256"]
     assert len(list((tmp_path / "models" / "activations").glob("*.json"))) == 2
     assert (tmp_path / "models" / "artifacts" / (sha + ".json")).exists()  # never deleted
+
+
+def _refitted(root):
+    """write_model's artifact replaced by a later routine refit; returns (first sha, active sha)."""
+    first = write_model(root)["model_sha256"]
+    artifact = {"schema": reader.ARTIFACT_SCHEMA, "model_id": "h63_xs_u7_20270129",
+                "recipe": {"name": core.RECIPE["name"], "frozen_sha256": core.RECIPE_SHA256},
+                "slope": {"b": 1.02, "fit_cutoff_exclusive": "2027-01-30"}, "first_signal_date": "2027-01-29"}
+    sha = cli.write_artifact(root, artifact)
+    cli.activate(root, sha, artifact, cli.authorization_record("routine_refit", cli.ROUTINE_REFIT_TEXT, None, None),
+                 first, None)
+    return first, sha
+
+
+def _rollback(root, sha):
+    return cli.cmd_rollback(SimpleNamespace(root=str(root), to=sha, authorization="使用者核准回復", decided_at=None))
+
+
+def test_rollback_restarts_the_63_session_wait(tmp_path, monkeypatch, capsys):
+    """回復到舊模型後重新起算 63 個交易日：隔天的例行重擬不會蓋掉使用者剛核准的回復。"""
+    first, _ = _refitted(tmp_path)
+    monkeypatch.setattr(cli.ledger, "utc_now", lambda: dt.datetime(2027, 2, 28, 22, tzinfo=dt.timezone.utc))
+    assert _rollback(tmp_path, first) == cli.EXIT_OK  # 台北 2027-03-01 06:00
+    assert "previous_model_unreadable" not in json.loads(capsys.readouterr().out)
+    assert reader.load_model(tmp_path)["pointer"]["previous_model_sha256"] == _refitted_sha(tmp_path)
+
+    def train(last):
+        sessions = pd.DatetimeIndex(pd.bdate_range("2026-10-01", last))
+        run = SimpleNamespace(root=tmp_path, sessions=sessions, D=sessions[-1], P=None, sc={"Sc": None}, gate=None)
+        return cli.step_train(run, kind="routine_refit", authorization_text="", decided_at=None, proposal=None,
+                              force=False, acceptance=None, supplement_sha="f" * 64)
+
+    def fit(*args):
+        raise RuntimeError("refit started")
+    monkeypatch.setattr(cli.core, "fit_b", fit)
+    after = pd.bdate_range("2027-03-02", periods=core.HORIZON)
+    assert train(after[0]) == {"status": "not_due", "sessions_since_fit": 1}
+    assert train(after[-2]) == {"status": "not_due", "sessions_since_fit": core.HORIZON - 1}
+    with pytest.raises(RuntimeError, match="refit started"):
+        train(after[-1])
+
+
+def _refitted_sha(root):
+    """The active sha before the rollback, read from the append-only activation history."""
+    newest_first = sorted((root / "models" / "activations").glob("*.json"), reverse=True)
+    return next(value["model_sha256"] for value in (json.loads(path.read_text(encoding="utf-8")) for path in newest_first)
+                if value["authorization"]["kind"] != "rollback")
+
+
+@pytest.mark.parametrize("damage", ["pointer_unreadable", "pointer_not_an_object", "pointer_edited", "pointer_with_nan",
+                                    "pointer_with_lone_surrogate", "artifact_changed", "artifact_missing"])
+def test_rollback_works_when_the_active_model_is_damaged(tmp_path, capsys, damage):
+    """現行指標或模型檔損壞正是需要回復的時候：可回復到完好的前一版；訓練與推論對損壞的模型照舊拒絕。"""
+    first, active = _refitted(tmp_path)
+    current = tmp_path / "models" / "current.json"
+    artifact = tmp_path / "models" / "artifacts" / (active + ".json")
+    if damage == "pointer_unreadable":
+        current.write_text("{", encoding="utf-8")
+    elif damage == "pointer_not_an_object":
+        current.write_text("null", encoding="utf-8")
+    elif damage == "pointer_edited":
+        current.write_text(current.read_text(encoding="utf-8").replace("routine_refit", "recipe_switch"), encoding="utf-8")
+    elif damage in ("pointer_with_nan", "pointer_with_lone_surrogate"):
+        pointer = json.loads(current.read_text(encoding="utf-8"))
+        pointer["consumer_id"] = float("nan") if damage == "pointer_with_nan" else "\ud800"
+        current.write_text(json.dumps(pointer), encoding="utf-8")
+    else:
+        os.chmod(artifact, 0o666)
+        if damage == "artifact_changed":
+            artifact.write_bytes(artifact.read_bytes() + b" ")
+        else:
+            artifact.unlink()
+    with pytest.raises(cli.CliError) as caught:
+        cli.current_model(tmp_path)
+    assert caught.value.code == "h63xs_model_integrity"
+    capsys.readouterr()
+    assert _rollback(tmp_path, first) == cli.EXIT_OK
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "rolled_back" and out["previous_model_unreadable"].startswith("h63xs_model_integrity")
+    pointer = reader.load_model(tmp_path)["pointer"]
+    assert pointer["model_sha256"] == first and pointer["activation_id"] == out["activation_id"]
+    assert pointer["authorization"]["kind"] == "rollback" and pointer["previous_model_sha256"] is None
 
 
 def test_out_of_range_slope_is_never_activated(tmp_path):

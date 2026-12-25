@@ -135,9 +135,11 @@ def load_model(root: Any = None) -> Dict[str, Any]:
     base = root_dir(root)
     try:
         pointer = json.loads((base / "models" / "current.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        sealed = isinstance(pointer, dict) and pointer.get("schema") == CURRENT_SCHEMA and \
+            pointer.get("integrity_sha256") == pointer_integrity(pointer)
+    except (OSError, ValueError) as exc:  # not JSON, or values canonical JSON cannot hold (NaN, lone surrogates)
         raise H63XsUnavailable("h63xs_model_integrity", "current.json unreadable") from exc
-    if pointer.get("schema") != CURRENT_SCHEMA or pointer.get("integrity_sha256") != pointer_integrity(pointer):
+    if not sealed:
         raise H63XsUnavailable("h63xs_model_integrity", "pointer schema or integrity")
     path = base / "models" / "artifacts" / (str(pointer.get("model_sha256")) + ".json")
     try:
@@ -242,7 +244,7 @@ def load_forward_summary(root: Any = None) -> Optional[Dict[str, Any]]:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if value.get("schema") != ledger.SUMMARY_SCHEMA:
+    if not isinstance(value, dict) or value.get("schema") != ledger.SUMMARY_SCHEMA:
         return None
     return value
 

@@ -297,6 +297,8 @@ def _older_block(snapshot_root, base_target, label=preopen.C0_BASE_LABEL):
 def _assert_older_snapshot_caption(caption, note, base_target):
     lines = caption.splitlines()
     assert note in lines and caption.count("沿用較舊快照") == 1
+    # 美股漲跌屬於快照自己的目標日，不得寫成本次的建議日
+    assert "前一晚美股收漲（以快照目標日計，本次不判定建議日）" in lines and "（建議日）" not in caption
     assert caption.count("20261016") == 1 and "本次分析資料日 20261019" not in caption
     if base_target:
         assert DATE_REMINDER in lines and "保留原目標日" not in caption

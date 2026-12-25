@@ -928,7 +928,7 @@ def main(horizon,argv=None):
         help='明確使用候選模型產生研究報告；不改單股採用指標、共用模型或前瞻帳本')
     parser.add_argument('--horizons',help='僅候選模式：市場交易日期限，以逗號分隔；預設沿用入口期限')
     parser.add_argument('--h1-source',choices=preopen.SOURCES,
-        help='H1 顯示來源：auto（預設；開盤前版快照新鮮就用，否則回退 C0 基準並標示原因）、'
+        help='H1 顯示來源：auto（預設；開盤前版快照可用就用，較舊的快照照用並註記，不可用才回退 C0 基準並標示原因）、'
              'preopen（必須用開盤前版，不可用即停止）、c0（強制舊行為）；未指定時讀環境變數 '+preopen.SOURCE_ENV)
     parser.add_argument('--h63-source',choices=h63xs.SOURCES,
         help='H63 顯示來源（ADR-0009）：auto（預設；U7 三個月相對強弱快照可用就顯示，否則只顯示原因）、'

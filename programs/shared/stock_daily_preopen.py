@@ -415,6 +415,13 @@ def sessions_between(calendar, signal_date, target_date, market=None):
     return int(j - i), "verified"
 
 
+def before_calendar(calendar, signal_date, market=None):
+    """訊號日早於已驗證日曆的第一個 session：日曆只保留約一年，窗口之前的日期無法判定是不是交易日。"""
+    sess = (calendar.get("sessions") or {}).get(str(market)) if market else None
+    sess = sess or calendar["all_sessions"]
+    return bool(sess) and str(signal_date)[:10] < sess[0]
+
+
 def qingming(year):
     """民族掃墓節（清明）：2021～2043 年落在 4/4（年份除以 4 餘 0 或 1）或 4/5（餘 2 或 3）。"""
     return dt.date(year, 4, 4) if year % 4 in (0, 1) else dt.date(year, 4, 5)
@@ -1463,13 +1470,14 @@ def settle_rows(con, calendar, lookups, *, resettle=False, source_note=""):
     互相覆蓋）。sessions_ahead 以已驗證日曆計算；target 不是 session 的列標 void 且 observed_return 清空
     （settlement_source=calendar_only）；1 個 session 的列 settled_h1，多個 session 的列 settled_multi_session
     （保留報酬但不計分）；價格未到的列維持 pending；價格來源缺兩端收盤但舊值存在的列標 legacy_unverified
-    （保留舊值，不計分、不進校準池）。只有狀態／值／sessions_ahead 改變的列才寫入（observed_at 保持首次結算時間；
-    --resettle 重跑時未變的列也不動）。回傳各狀態的列數、值被改動的列數與未變動（未寫入）的列數。"""
+    （保留舊值，不計分、不進校準池）；訊號日早於日曆窗口的列（before_calendar）無法重新核對，一律維持原狀。
+    只有狀態／值／sessions_ahead 改變的列才寫入（observed_at 保持首次結算時間；--resettle 重跑時未變的列也不動）。
+    回傳各狀態的列數、值被改動的列數與未變動（未寫入）的列數。"""
     cols = "rowid, signal_date, target_date, stock_id, market, observed_return, sessions_ahead, settlement_status, settlement_source"
     where = "" if resettle else f" WHERE {SETTLE_TODO_SQL}"
     rows = pd.read_sql(f"SELECT {cols} FROM predictions{where}", con)
     counts = {"evaluated": int(len(rows)), "changed_value": 0, "cleared_value": 0, "unverified_future": 0,
-              "unchanged": 0}
+              "before_calendar": 0, "unchanged": 0}
     for status in (STATUS_SETTLED_H1, STATUS_SETTLED_MULTI, STATUS_LEGACY, STATUS_PENDING, *VOID_STATUSES):
         counts[status] = 0
     if rows.empty:
@@ -1482,6 +1490,10 @@ def settle_rows(con, calendar, lookups, *, resettle=False, source_note=""):
         return prev_n == n and row.settlement_status == status
 
     for row in rows.itertuples(index=False):
+        if before_calendar(calendar, row.signal_date, row.market):
+            counts["before_calendar"] += 1
+            counts["unchanged"] += 1
+            continue
         n, status = sessions_between(calendar, row.signal_date, row.target_date, row.market)
         prev = None if pd.isna(row.observed_return) else float(row.observed_return)
         if status in VOID_STATUSES:
@@ -1581,9 +1593,9 @@ def cmd_settle(args):
                 del px
                 note = f"central_panel:{head_sha[:12]}"
         except (OSError, ValueError, PreopenCalendarError) as exc:
-            # 日曆不可用（sidecar 被汰除且目錄無可驗證檔、proof 損毀…）：不結算、只重寫摘要；predict 的守門另行判定
+            # 日曆不可用（sidecar 被汰除且目錄無可驗證檔、proof 損毀…）或價格檔讀取失敗：不結算、只重寫摘要；predict 的守門另行判定
             skipped = f"{type(exc).__name__}: {exc}"
-            log(f"settle 略過（已驗證日曆不可用，{len(todo):,} 列維持原狀）：{skipped}")
+            log(f"settle 略過（已驗證日曆不可用或價格檔讀取失敗，{len(todo):,} 列維持原狀）：{skipped}")
         if skipped is None:
             log(f"calendar {calendar['source']} verified_asof={calendar['verified_asof']} last_session={calendar['last_session']} "
                 f"sha={str(calendar['sha256'])[:12]}")

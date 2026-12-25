@@ -317,6 +317,12 @@ def test_predict_auto_reuses_an_older_snapshot_with_a_note(loaded_scope, model, 
     assert context["ranking_status"] == "preopen_model_ranking"
     assert "沿用較舊快照" in html and "沿用較舊快照" in _xlsx_strings(output)
     assert "原目標日" in html and "開盤前版可交易 Top10" in html
+    # 快照的美股漲跌屬於快照自己的目標日：不判定建議日，也不用建議日的綠色樣式
+    label = "本次不判定建議日：前一晚美股收漲（以快照目標日計）"
+    assert payload["preopen_gate"] == context["preopen_gate"] == {
+        "gate_us_up": True, "code": "snapshot_target_only", "label": label, "recommended": False}
+    assert '<p class="gate gate-unknown">' + label + "</p>" in html and label in _xlsx_strings(output)
+    assert '<p class="gate gate-up">' not in html and "（建議日）" not in html + _xlsx_strings(output)
     assert {row["snapshot_signal_date"] for row in payload["predictions"] if row["model_source"] == "preopen"} == {T.replace("-", "")}
 
 
@@ -482,12 +488,35 @@ def test_disclosure_table_is_keyed_by_snapshot_recipe_name(meta, entry, declared
         assert record_gate == {"gate_us_up": key, "code": code, "label": labels[key], "recommended": gate is True}
 
 
+@pytest.mark.parametrize("gate,raw,shown", [
+    (True, "美股收漲（建議日）", "本次不判定建議日：前一晚美股收漲（以快照目標日計）"),
+    (False, "美股未收漲（非建議日）", "本次不判定建議日：前一晚美股未收漲（以快照目標日計）"),
+    (None, "美股漲跌未知", "美股漲跌未知"),
+])
+def test_console_note_never_calls_another_target_day_a_suggested_day(preopen_fixture, gate, raw, shown):
+    """RUN_TOP10 印出的說明與同一份報告一致；報告資料保留的快照原文與新鮮快照的說明不變。"""
+    _write(preopen_fixture, gate_us_up=gate, us_status="missing" if gate is None else "ok")
+    fresh = preopen_source.confirm_target(preopen_source.choose("auto", "default", D), NEXT_D)
+    assert fresh.note(console=True) == fresh.note() and "｜" + raw + "｜" in fresh.note()
+    older = preopen_source.choose("auto", "default", NEXT_D)
+    other_target = preopen_source.confirm_target(preopen_source.choose("auto", "default", D), "2026-10-21")
+    for choice in (older, other_target):
+        assert choice.active and "｜" + raw + "｜" in choice.note() and choice.preopen_meta()["describe"] in choice.note()
+        assert choice.note(console=True) == choice.note().replace(raw, shown)
+
+
 def test_v1_constants_and_single_argument_gate_record_are_unchanged():
     assert list(preopen_source.DISCLOSURE) == V1_LINES and preopen_source.DISCLOSURE_SOURCE == V1_SOURCE
     assert preopen_source.GATE == V1_GATE
     for gate, (code, label) in V1_GATE.items():
         assert preopen_source.gate_record(gate) == {"gate_us_up": gate, "code": code, "label": label,
                                                     "recommended": gate is True}
+        # 較舊快照或目標日不同：各配方都不判定建議日；漲跌未知時文字不變
+        other = preopen_source.gate_record(gate, {"recipe": V2_RECIPE}, other_day=True)
+        assert other["gate_us_up"] is gate and other["recommended"] is False
+        assert other["code"] == ("unknown" if gate is None else "snapshot_target_only")
+        assert other["label"] == (label if gate is None else
+                                  "本次不判定建議日：前一晚美股" + ("收漲" if gate else "未收漲") + "（以快照目標日計）")
     long_name = "x" * 200
     shown = preopen_source.disclosure_record({"recipe": {"name": long_name}})
     assert shown["recipe"] == long_name and "「" + "x" * preopen_source.RECIPE_NAME_SHOWN_MAX + "」" in shown["lines"][1]
@@ -539,6 +568,10 @@ def test_check_preopen_reports_availability_and_fails_only_when_required(preopen
     assert "開盤前版快照可用" in capsys.readouterr().out
     stale = app.check_preopen(NEXT_D, "auto", "default")
     assert stale["reason"] is None and stale["status"] == "available" and "沿用較舊快照" in stale["line"]
+    assert summary["gate"]["code"] == "recommended_day" and stale["gate"]["code"] == "snapshot_target_only"
+    # 同一次檢查印出的說明行與閘門一致：較舊快照不寫建議日，新鮮快照照原文
+    assert "｜美股收漲（建議日）｜" in summary["line"]
+    assert "（建議日）" not in stale["line"] and "｜" + stale["gate"]["label"] + "｜模型 " in stale["line"]
     assert app.check_preopen(NEXT_D, "preopen", "cli")["status"] == "available"
     # 檢查不寫任何檔案。
     files = sorted(path.relative_to(preopen_fixture.root).as_posix() for path in preopen_fixture.root.rglob("*") if path.is_file())

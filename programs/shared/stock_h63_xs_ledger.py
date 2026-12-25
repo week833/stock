@@ -228,8 +228,12 @@ def replace_json(path: Path, value: Any) -> None:
 def append_line(path: Path, value: Dict[str, Any]) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    with open(path, "a", encoding="utf-8", newline="\n") as stream:
-        stream.write(line + "\n")
+    with open(path, "ab+") as stream:
+        if stream.tell():
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":  # 前次寫到一半：另起一行，這一筆才讀得回來
+                stream.write(b"\n")
+        stream.write((line + "\n").encode("utf-8"))
         stream.flush()
         os.fsync(stream.fileno())
     return line

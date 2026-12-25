@@ -61,8 +61,7 @@
 - 第二批（20261102 01:27，批次 SHA 04eccdc87f95a8fe92040eda2afa1a3add6c03d1251c6500ffa643a9de999cdc，紀錄 `deploy\20261101T172700Z\`）：H63 報告的價格圖日期軸標籤與圖表註記也改為 YYYYMMDD（圖表只以日期當標籤、位置依序號）；`single_stock_analysis\tests\test_single_stock_h63_xs.py` 6386e22a… → 678dc0da…。
 - P0（選定路徑在現行 head 能否出報告）已解除：以部署前的現行程式實跑 2376 H1＋H63，兩份都通過 validate_selected_report（rc 0；兩份共約 42 分鐘，屬既有效能）。
 - 新程式端到端（副本模組、現行 head、輸出改到 C:）：2376 H1＋H63 兩份都通過 validate_selected_report（rc 0）；H63 帶 U7 區塊（p 0.586、相對偏強、排名 136／1,060、區間 −20.7%～＋32.5%），可見文字沒有 ISO 日期、「上漲機率」只出現在「不是上漲機率」。H1 逐位元組回歸（3 份 H1、2 份舊版 H63）章節、SHA、machine evidence、caption 全部相同。
-- 部署後在 live 目錄跑：shared 新測試 50、單股相關 319、Telegram 404 全過；[INFO] log: D:\TWStockData\program_data\stock_h63_xs\logs\h63_xs_daily_20261102.log
-[INFO] H63 U7 daily ok 以 cmd.exe 在正式資料根實跑 exit 0（同一 head 判定 already_recorded）。
+- 部署後在 live 目錄跑：shared 新測試 50、單股相關 319、Telegram 404 全過；`RUN_H63_XS_DAILY.cmd` 以 cmd.exe 在正式資料根實跑 exit 0（同一 head 判定 already_recorded），log 為 `D:\TWStockData\program_data\stock_h63_xs\logs\h63_xs_daily_20261102.log`。
 
 ## 5. 未完成與阻擋
 
