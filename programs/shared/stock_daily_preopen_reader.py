@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -38,6 +39,12 @@ import pandas as pd
 DEFAULT_ROOT = Path(r"D:\TWStockData\program_data\stock_daily_preopen")
 LATEST_SCHEMA = "tw-stock-preopen-latest-v1"
 SNAPSHOT_SCHEMA = "tw-stock-preopen-snapshot-v1"
+RETURN_RANKING_POLICY = "expected_return_desc_v1"
+REPORT_RANKING_POLICY = "probability_return_profit_desc_v1"
+REPORT_RANKING_RULE = ("上漲機率由高到低；機率相同再比預估漲幅%，仍同分再比每張預估獲利（均由高到低）。"
+                       "三項均同分時，依市場、股票代碼升序。")
+REPORT_PROFIT_NOTE = "每張以 1,000 股計，按訊號日未還原收盤價與預估漲幅估算，未扣手續費與稅。"
+PROFIT_SHARES = 1000
 MODEL_LABEL = "開盤前版 H1（HGB，含前一晚美股）"
 REQUIRED_COLUMNS = (
     "signal_date", "target_date", "stock_id", "market", "p_up", "p_up_raw", "exp_ret", "exp_ret_raw",
@@ -241,6 +248,7 @@ class PreopenUnavailable(RuntimeError):
 class PreopenSnapshot:
     meta: dict
     frame: pd.DataFrame
+    _has_report_ranks: bool = False
 
     @property
     def signal_date(self):
@@ -285,8 +293,45 @@ class PreopenSnapshot:
 
     def top(self, n=10, tradable_only=True):
         f = self.frame[self.frame["tradable"]] if tradable_only else self.frame
+        if self._has_report_ranks:
+            return f.sort_values("rank").head(n).reset_index(drop=True)
         return f.sort_values(["p_up", "exp_ret", "market", "stock_id"],
                              ascending=[False, False, True, True]).head(n).reset_index(drop=True)
+
+
+def _report_sort_key(column):
+    if column.name in ("exp_ret", "p_up"):
+        values = pd.to_numeric(column, errors="coerce")
+        return values.where(values.abs().lt(float("inf")))
+    if column.name == "market":
+        return column.astype(str).str.upper()
+    return column
+
+
+def with_report_ranks(snapshot):
+    """Derive report ranks and per-lot estimates while preserving the published snapshot."""
+    frame = snapshot.frame.copy()
+    raw_close = pd.to_numeric(frame["signal_close"], errors="coerce").astype(float)
+    expected_return = pd.to_numeric(frame["exp_ret"], errors="coerce").astype(float)
+    profit = (raw_close.where(raw_close.gt(0) & raw_close.lt(float("inf")))
+              * expected_return.where(expected_return.abs().lt(float("inf"))) * PROFIT_SHARES)
+    frame["expected_profit_per_lot"] = profit.where(profit.abs().lt(float("inf")))
+    frame = frame.sort_values(
+        ["p_up", "exp_ret", "expected_profit_per_lot", "market", "stock_id"],
+        ascending=[False, False, False, True, True],
+        key=_report_sort_key,
+    )
+    for column in ("rank", "rank_tradable"):
+        source = "source_" + column
+        if source not in frame:
+            frame[source] = frame[column]
+    frame["rank"] = range(1, len(frame) + 1)
+    frame["rank_tradable"] = frame["tradable"].cumsum().where(frame["tradable"])
+    meta = deepcopy(snapshot.meta)
+    meta.update(ranking_policy=REPORT_RANKING_POLICY, ranking_rule=REPORT_RANKING_RULE,
+                profit_basis="signal_close_times_expected_return", profit_shares=PROFIT_SHARES,
+                profit_costs_included=False)
+    return PreopenSnapshot(meta=meta, frame=frame, _has_report_ranks=True)
 
 
 def root_dir(root=None):
@@ -473,6 +518,9 @@ def describe(meta):
     snapshot_note = meta.get("snapshot_note_zh")
     snapshot_txt = f"｜{snapshot_note}" if snapshot_note else ""
     gate = meta.get("gate_us_up")
-    gate_txt = "美股收漲（建議日）" if gate is True else ("美股未收漲（非建議日）" if gate is False else "美股漲跌未知")
+    if meta.get("ranking_policy") in (RETURN_RANKING_POLICY, REPORT_RANKING_POLICY):
+        gate_txt = "美股收漲" if gate is True else ("美股未收漲" if gate is False else "美股漲跌未知")
+    else:
+        gate_txt = "美股收漲（建議日）" if gate is True else ("美股未收漲（非建議日）" if gate is False else "美股漲跌未知")
     return (f"{MODEL_LABEL}｜訊號日 {_ymd(meta.get('signal_date'))} → 目標日 {_ymd(meta.get('target_date'))}"
             f"｜{status}{chips_txt}{calendar_txt}{ledger_txt}{snapshot_txt}｜{gate_txt}｜模型 {str(meta.get('model_sha256', ''))[:12]}")

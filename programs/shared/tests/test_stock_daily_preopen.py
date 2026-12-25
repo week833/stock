@@ -114,6 +114,68 @@ def test_reader_roundtrip_and_freshness(tmp_path):
     assert "沿用較舊快照" in older.meta["snapshot_note_zh"]
 
 
+def test_report_ranks_use_probability_return_and_per_lot_profit_without_changing_source():
+    frame = pd.DataFrame([
+        ("1101", "TWSE", 0.99, 0.02, 1000, True),
+        ("3001", "TWSE", 0.90, 0.08, 10, True),
+        ("1001", "TWSE", 0.90, 0.04, 1000, True),
+        ("5000", "TPEx", 0.90, 0.04, 2000, True),
+        ("2000", "TWSE", 0.90, 0.04, 2000, True),
+        ("1500", "TWSE", 0.90, 0.04, np.nan, True),
+        ("1510", "TWSE", 0.90, 0.04, np.inf, True),
+        ("1520", "TWSE", 0.90, 0.04, 1e308, True),
+        ("4000", "TWSE", 0.90, -0.02, 20, True),
+        ("4001", "TWSE", 0.90, -0.02, 100, True),
+        ("3999", "TWSE", 0.90, -0.02, 0, True),
+        ("3002", "TWSE", 0.75, 0.15, 20, True),
+        ("0999", "TWSE", 0.995, 0.20, 3, False),
+    ], columns=["stock_id", "market", "p_up", "exp_ret", "signal_close", "tradable"])
+    source_order = frame.sort_values(["p_up", "exp_ret", "market", "stock_id"],
+                                     ascending=[False, False, True, True])
+    frame["rank"] = pd.Series(range(1, len(frame) + 1), index=source_order.index)
+    tradable_source = source_order.loc[source_order.tradable]
+    frame["rank_tradable"] = pd.Series(range(1, len(tradable_source) + 1), index=tradable_source.index)
+    meta = {"signal_date": "2026-10-16", "target_date": "2026-10-19", "us_overnight": {"status": "ok"},
+            "gate_us_up": True}
+    snap = reader.PreopenSnapshot(meta, frame)
+    before = frame.copy()
+    view = reader.with_report_ranks(snap)
+
+    expected = ["0999", "1101", "3001", "5000", "2000", "1001", "1500", "1510", "1520",
+                "4000", "4001", "3999", "3002"]
+    assert view.top(len(frame), tradable_only=False)["stock_id"].tolist() == expected
+    assert view.top(len(frame))["stock_id"].tolist() == expected[1:]
+    assert snap.top(len(frame))["stock_id"].tolist() == tradable_source["stock_id"].tolist()
+    assert view.top(len(frame))["rank_tradable"].tolist() == list(range(1, len(frame)))
+    assert view.row("0999")["rank"] == 1 and pd.isna(view.row("0999")["rank_tradable"])
+    assert view.row("2000")["source_rank"] == snap.row("2000")["rank"]
+    assert view.row("2000")["source_rank_tradable"] == snap.row("2000")["rank_tradable"]
+    assert view.row("1101")["exp_ret"] == 0.02 and view.row("1101")["p_up"] == 0.99
+    assert view.row("1101")["expected_profit_per_lot"] == 20000
+    assert view.row("5000")["expected_profit_per_lot"] == 80000
+    assert view.row("4000")["expected_profit_per_lot"] == -400
+    assert all(pd.isna(view.row(stock)["expected_profit_per_lot"]) for stock in ("1500", "1510", "1520", "3999"))
+    assert (view.signal_date, view.target_date) == (snap.signal_date, snap.target_date)
+    assert view.meta["ranking_policy"] == reader.REPORT_RANKING_POLICY and "建議日" not in describe(view.meta)
+    assert view.meta["profit_basis"] == "signal_close_times_expected_return"
+    assert view.meta["profit_shares"] == 1000 and view.meta["profit_costs_included"] is False
+    assert "ranking_policy" not in snap.meta and view.meta["us_overnight"] is not snap.meta["us_overnight"]
+    pd.testing.assert_frame_equal(snap.frame, before)
+    pd.testing.assert_frame_equal(reader.with_report_ranks(view).frame, view.frame)
+
+    strings = frame.assign(exp_ret=frame.exp_ret.map(lambda value: f"{value:.1e}"),
+                           p_up=frame.p_up.map(str), signal_close=frame.signal_close.map(str))
+    from_strings = reader.with_report_ranks(reader.PreopenSnapshot(meta, strings))
+    assert from_strings.frame["stock_id"].tolist() == expected
+    assert from_strings.row("3001")["exp_ret"] == "8.0e-02"
+    assert from_strings.row("3001")["expected_profit_per_lot"] == 800
+
+    invalid_returns = frame.assign(exp_ret=frame.exp_ret.mask(frame.stock_id.eq("1101"), np.inf)
+                                   .mask(frame.stock_id.eq("3001"), np.nan))
+    invalid = reader.with_report_ranks(reader.PreopenSnapshot(meta, invalid_returns))
+    assert all(pd.isna(invalid.row(stock)["expected_profit_per_lot"]) for stock in ("1101", "3001"))
+
+
 def test_reader_rejects_tampered_snapshot(tmp_path):
     meta = write_fixture(tmp_path)
     p = tmp_path / meta["snapshot"]
@@ -1190,3 +1252,51 @@ def test_predict_scheduled_path_skips_exchange_closure(tmp_path, monkeypatch):
     m2 = _only_manifest(root2)
     assert (m2["target_date"], m2["target_date_source"]) == ("2026-10-20", "next_weekday_assumed")
     assert m2["calendar_gate"]["reasons"] == ["central_max_date_unknown"]
+
+
+def test_clocked_global_holds_on_wti_and_on_gold_at_zero():
+    """Plan A: on the clocked (production) read path on_wti / on_gold are the constant 0.0; nothing else changes."""
+    import stock_daily_preopen_features as pfeat
+    us_days = pd.bdate_range("2026-09-01", "2026-11-12")
+    g = _global({inst: us_days for inst in pfeat.INSTS_US + pfeat.INSTS_FX + pfeat.INSTS_ASIA})
+    dates = pd.bdate_range("2026-10-20", "2026-11-12")
+    next_date = pd.Series(dates, index=dates).shift(-1)
+    next_date.iloc[-1] = pd.Timestamp("2026-11-13")
+    plain = pfeat._global_features(g.copy(), dates, next_date)  # no clock: research builder / parity path
+    assert plain[["on_wti", "on_gold"]].notna().all().all() and (plain[["on_wti", "on_gold"]] != 0).all().all()
+    taipei = dt.timezone(dt.timedelta(hours=8))
+    versions = {}
+    for inst, symbol in (("wti", "CL=F"), ("gold", "GC=F")):
+        versions[inst] = []
+        for day, value in g[inst].items():  # every close is observed the next morning, 06:40 Taipei
+            seen = dt.datetime.combine(day.date() + dt.timedelta(days=1), dt.time(6, 40), taipei).isoformat()
+            versions[inst].append({"date": day.date().isoformat(), "symbol": symbol, "field": "adj_close",
+                                   "value": float(value), "known_by": seen, "version_at": seen})
+    tape = {"schema": pfeat._VINTAGE_ATTR, "read_at": "2026-11-13T07:16:00+08:00", "versions": versions, "diagnostic": {}}
+    clocked = g.copy()
+    clocked.attrs[pfeat._VINTAGE_ATTR] = tape
+    out = pfeat._global_features(clocked, dates, next_date)
+    assert list(out.columns) == list(plain.columns)
+    assert (out[["on_wti", "on_gold"]] == 0.0).all().all()  # constant: never NaN, never a real value
+    rest = [c for c in plain.columns if c not in ("on_wti", "on_gold")]
+    pd.testing.assert_frame_equal(out[rest], plain[rest])  # the other 7 on_* and every g_* stay as they were
+    assert tape["diagnostic"]["suspended_overnight_features"] == {"on_wti": 0.0, "on_gold": 0.0}
+    assert set(tape["diagnostic"]["selection"]) == {"wti", "gold"}  # the clock diagnostics are still recorded
+
+
+def test_fit_never_uses_constant_on_wti_and_on_gold():
+    """A constant column cannot be split on: the refit ignores on_wti / on_gold whatever arrives at prediction."""
+    panel, dates = _tiny_panel()
+    panel[["on_wti", "on_gold"]] = np.float32(0.0)  # what the clocked production path feeds
+    recipe = {**producer.RECIPE_V2, "hgb": {**producer.RECIPE_V2["hgb"], "max_iter": 5, "min_samples_leaf": 20},
+              "sources": [{"seeds": [0, 1], "train_window": 30, "recency_halflife": None, "weight": 1.0},
+                          {"seeds": [0], "train_window": 40, "recency_halflife": 10, "weight": 2.0}]}
+    model, _ = producer.fit_model(panel, dates, 50, recipe)
+    rows = panel[panel["di"] == 50]
+    p0, r0 = producer.predict_raw(model, rows, recipe)
+    for value in (np.nan, 0.03):
+        other = rows.copy()
+        other[["on_wti", "on_gold"]] = np.float32(value)
+        p1, r1 = producer.predict_raw(model, other, recipe)
+        assert np.array_equal(p0, p1) and np.array_equal(r0, r1)
+    assert np.isfinite(p0).all() and np.isfinite(r0).all()

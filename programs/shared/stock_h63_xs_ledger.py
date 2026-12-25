@@ -35,6 +35,8 @@ GENESIS = "0" * 64
 FREEZE_EXTRA_SESSIONS = 5
 NO_LABEL_AFTER_SESSIONS = 2 * core.HORIZON
 MIN_DAILY_ROWS = 30
+FORMAL_DATA_ROOT = Path(r"D:\TWStockData\program_data\stock_h63_xs")
+FORMAL_REVIEW_PATH = Path(r"D:\TWStockData\report\模型研究\H63\review_zh.txt")
 
 PREREGISTERED_REVIEW_V3: Dict[str, Any] = {
     "version": "h63-xs-prereg-v3",
@@ -643,8 +645,8 @@ def _auc(y: np.ndarray, p: np.ndarray) -> float:
 
 def review(root: Any) -> Dict[str, Any]:
     """Daily reference metrics and the 63-session block verdict from frozen labels (earliest prospective block per
-    decision date, gate-passing days only).  Writes forward_daily.csv, forward_blocks.csv, summary.json and
-    review_zh.txt in state\\."""
+    decision date, gate-passing days only).  Writes metrics in state\\ and the Chinese review in the report folder
+    for the formal data root. An isolated run keeps the Chinese review with its metrics."""
     paths = Paths(root)
     lines, chain = read_index(paths)
     settled_path = paths.settlement / "settled_rows.parquet"
@@ -688,7 +690,12 @@ def review(root: Any) -> Dict[str, Any]:
     daily.to_csv(paths.state / "forward_daily.csv", index=False)
     blocks.to_csv(paths.state / "forward_blocks.csv", index=False)
     replace_json(paths.summary, core.jsonable(summary))
-    (paths.state / "review_zh.txt").write_text(review_text(summary), encoding="utf-8", newline="\n")
+    review_path = paths.state / "review_zh.txt"
+    if paths.root.resolve() == FORMAL_DATA_ROOT.resolve():
+        review_path = FORMAL_REVIEW_PATH
+        review_path.parent.mkdir(parents=True, exist_ok=True)
+    # Write in place so the legacy hard link and the report path keep sharing the same file.
+    review_path.write_text(review_text(summary), encoding="utf-8", newline="\n")
     return summary
 
 

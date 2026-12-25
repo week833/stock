@@ -174,12 +174,13 @@ def policy_identity(binding):
     return result
 
 
-def original_model_binding(pointer, drift=None):
+def original_model_binding(pointer, drift=None, *, linear_input=None):
     """Read original coefficient/sidecar bytes without importing or refitting.
 
     The training-time core identity is the sha recorded in the artifact (which
     must agree with its own sidecar).  The current core file is only compared:
     a difference is the label ``inference_code_differs_from_training``.
+    A caller can request the parsed sidecar for the linear runtime's checks.
     """
     drift = _drift(drift)
     _require(isinstance(pointer, Mapping) and pointer.get("schema") == "tw-stock-daily-linear-current-v1",
@@ -230,6 +231,8 @@ def original_model_binding(pointer, drift=None):
         "sidecar_sha256": hashlib.sha256(sidecar_raw).hexdigest(), "module_sha256": core_sha,
         "schema": MODEL_SCHEMA, "feature_schema": FEATURE_SCHEMA, "feature_order": list(FEATURE_ORDER),
         "target_definition": copy.deepcopy(metadata.get("target_definition"))}
+    if linear_input is not None:
+        linear_input.update(sidecar=sidecar, sidecar_has_bom=sidecar_raw.startswith(b"\xef\xbb\xbf"))
     return result, anchor, model
 
 
@@ -352,7 +355,7 @@ def _differing_fields(before, after):
 
 
 def validate_contract_adoption(receipt_ref, pointer, *, expected_current_contract,
-                               expected_current_projection, expected_original_projection):
+                               expected_current_projection, expected_original_projection, linear_input=None):
     """Audit a receipt against live references and two real projections (optional audit).
 
     Content-addressed bytes (receipt, projections, sealed core, original policy
@@ -367,7 +370,8 @@ def validate_contract_adoption(receipt_ref, pointer, *, expected_current_contrac
     # Program-version differences are labels of their own; they do not make the
     # administrative adoption unverified (forward isolation is for adoption).
     code = C0VersionDrift()
-    original, anchor, model = original_model_binding(pointer, code)
+    artifact_input = {"linear_input": {}} if linear_input is not None else {}
+    original, anchor, model = original_model_binding(pointer, code, **artifact_input)
     if receipt.get("original_model") != original or receipt.get("original_training_policy_identity") != policy_identity(anchor):
         drift.note("adoption_receipt_model_differs", recorded=(receipt.get("original_model") or {}).get("sha256"),
             actual=original["sha256"], detail={"fields": [key for key in sorted(set(original) | set(receipt.get("original_model") or {}))
@@ -421,6 +425,8 @@ def validate_contract_adoption(receipt_ref, pointer, *, expected_current_contrac
         drift.note("effective_semantics_changed", recorded=before_digest, actual=after_digest,
             detail={"differing_fields": _differing_fields(before, after), "receipt_equal": semantics.get("equal")})
     status = "verified" if not drift.labels else "drift"
+    if linear_input is not None:
+        linear_input.update(artifact_input["linear_input"])
     return {"schema": SCHEMA, "verified": not drift.labels, "status": status, "mismatches": drift.labels,
         "code_labels": code.labels, "contract_adoption_ref": reference,
         "original_model_feature_contract": anchor, "original_model": original, "model": model,

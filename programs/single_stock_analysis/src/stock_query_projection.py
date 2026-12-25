@@ -32,6 +32,7 @@ except ModuleNotFoundError:  # shared/ is not on sys.path yet (module imported d
     import date_format as cd
 
 import stock_cache_lifecycle as cache_lifecycle
+import stock_market_daily_reader as market_daily_reader
 
 
 SCHEMA = "stock-query-projection-v1"
@@ -201,6 +202,11 @@ def _prepare_descriptor(root, descriptor, route_id, parent_identity, source_iden
         source_hash = _identity_hash(source)
     except ProjectionIntegrityError:
         raise
+    entry = dict(descriptor, route_id=route_id, path=relative, sha256=digest, size=size)
+    try:
+        partitioned = market_daily_reader.is_partitioned(entry, route_id)
+    except ValueError as exc:
+        raise ProjectionIntegrityError(str(exc)) from exc
     return {
         "root": root,
         "artifact": artifact,
@@ -212,7 +218,8 @@ def _prepare_descriptor(root, descriptor, route_id, parent_identity, source_iden
         "parent_identity_sha256": parent_hash,
         "source_identity": source,
         "source_identity_sha256": source_hash,
-        "publication_entry": dict(descriptor),
+        "publication_entry": entry if partitioned else dict(descriptor),
+        "partitioned": partitioned,
     }
 
 
@@ -230,6 +237,9 @@ def _physical_identity(prepared):
         "projection_schema_version": PROJECTION_SCHEMA_VERSION,
         "shard_layout_policy": dict(_STOCK_BUCKET_LAYOUT_POLICY),
     }
+    if prepared.get("partitioned"):
+        identity["body_format"] = market_daily_reader.BODY_FORMAT
+        identity["record_count"] = prepared["publication_entry"].get("record_count")
     return identity
 
 
@@ -893,11 +903,16 @@ def _build_projection(prepared, query_root, cache_key, expected_identity,
     writers = None
     with tempfile.TemporaryDirectory(prefix=cache_key[:16] + "-", dir=str(staging_root)) as temp:
         writers = _WriterPool(Path(temp))
-        raw = _HashingRaw(source_path)
-        buffered = io.BufferedReader(raw, buffer_size=65536)
-        text = io.TextIOWrapper(buffered, encoding="utf-8", errors="strict", newline="")
+        text = None
         try:
-            for ordinal, row in enumerate(_iter_json_rows(text)):
+            if prepared["partitioned"]:
+                rows = market_daily_reader.iter_rows(prepared["root"], prepared["publication_entry"])
+            else:
+                raw = _HashingRaw(source_path)
+                buffered = io.BufferedReader(raw, buffer_size=65536)
+                text = io.TextIOWrapper(buffered, encoding="utf-8", errors="strict", newline="")
+                rows = _iter_json_rows(text)
+            for ordinal, row in enumerate(rows):
                 if not isinstance(row, dict) or not row:
                     raise UnsupportedProjectionError("row_not_object")
                 if field_map is None:
@@ -932,7 +947,13 @@ def _build_projection(prepared, query_root, cache_key, expected_identity,
             if field_map is None:
                 field_map = requested_field_map or {"stock_field": None, "date_field": None}
             chunks = writers.finish()
-            raw_digest, raw_size = raw.digest.hexdigest(), raw.bytes_read
+            if prepared["partitioned"]:
+                # The reader independently verifies the pinned descriptor and each child.
+                raw_size = before.st_size
+            else:
+                raw_digest, raw_size = raw.digest.hexdigest(), raw.bytes_read
+                if (raw_digest, raw_size) != (prepared["sha256"], prepared["size_bytes"]):
+                    raise ProjectionIntegrityError("pinned_artifact_hash_mismatch")
         except UnsupportedProjectionError:
             writers.abort()
             raise
@@ -943,10 +964,8 @@ def _build_projection(prepared, query_root, cache_key, expected_identity,
             writers.abort()
             raise ProjectionIntegrityError("pinned_artifact_parse_failed") from exc
         finally:
-            text.close()
-
-        if (raw_digest, raw_size) != (prepared["sha256"], prepared["size_bytes"]):
-            raise ProjectionIntegrityError("pinned_artifact_hash_mismatch")
+            if text is not None:
+                text.close()
         try:
             after = source_path.stat()
         except OSError as exc:
@@ -1632,8 +1651,14 @@ def query_published_rows(root, artifact_descriptor, route_id, *, stock_ids=None,
         cache_key = _cache_key(prepared)
         physical_ref = dict(root=str(prepared["root"]), ref={"ref": prepared["relative_path"],
             "sha256": prepared["sha256"], "size": prepared["size_bytes"]}, expand=False, route_ids=[route_id])
+        physical_refs = [physical_ref]
+        if prepared["partitioned"]:
+            try:
+                physical_refs = market_daily_reader.physical_refs(root, prepared["publication_entry"])
+            except (OSError, ValueError, TypeError) as exc:
+                raise ProjectionIntegrityError("pinned_partition_descriptor_invalid") from exc
         cache_lease = cache_lifecycle.CacheLease(query_root, cache_key,
-            physical_refs=[physical_ref], cache_keys=[cache_key], already_locked=True)
+            physical_refs=physical_refs, cache_keys=[cache_key], already_locked=True)
     try:
         metrics = {
             "source_bytes_read": 0,
@@ -1654,6 +1679,8 @@ def query_published_rows(root, artifact_descriptor, route_id, *, stock_ids=None,
             "cache_hit": False,
             "build_elapsed_ms": 0,
         }
+        if prepared["partitioned"]:
+            metrics["partition_source_bytes_exclude_children"] = True
         manifest = _read_cache(query_root, cache_key, identity)
         status = "cache_hit"
         if manifest is None:

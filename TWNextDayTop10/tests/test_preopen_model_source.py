@@ -8,16 +8,21 @@
 """
 from __future__ import annotations
 
+import csv
+import hashlib
 import json
 import re
 import zipfile
+from copy import deepcopy
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import pandas as pd
 import pytest
 
 import test_per_market_asof as top10_case  # noqa: E402  (also puts PROJECT / shared tests on sys.path)
 from test_c0_per_market_asof import loaded_scope, model  # noqa: E402,F401  (pytest fixtures)
+from test_available_data_display import _xlsx_sheet  # noqa: E402
 import app  # noqa: E402
 import preopen_source  # noqa: E402
 import reporting  # noqa: E402
@@ -50,6 +55,11 @@ V1_GATE = {True: ("recommended_day", "建議日：前一晚美股收漲（保留
            False: ("not_recommended_day", "非建議日：歷史 Top10 命中僅約 55%（前一晚美股未收漲）"),
            None: ("unknown", "前一晚美股漲跌未知：無法判定是否為建議日")}
 _ABSENT = object()
+OLD_RANKING_SCOPE = ("下列 Top10 歷史數字依上漲機率、預估漲幅排序，未以獲利破同分。"
+                     "本報告加入獲利破同分後的 Top10 尚未另行回測。")
+REPORT_RANKING_TRADING_EFFECT = "開盤買進本報告 Top10 的交易效益尚未驗證"
+PROFIT_HEADER = "每張預估獲利（元）"
+PRICE_HEADERS = ["資料日收盤價（元）", "預估收盤價（元）", "預估最高價（元）", "預估最低價（元）"]
 
 
 def _write(preopen_fixture, recipe=_ABSENT, **overrides):
@@ -67,6 +77,41 @@ def _write(preopen_fixture, recipe=_ABSENT, **overrides):
 def _snapshot(root):
     reader, _ = preopen_source.prepared_reader()
     return reader.load_latest(root=root)
+
+
+def _expected_report_order(snapshot):
+    frame = snapshot.frame
+    return frame.assign(_profit=frame.signal_close * frame.exp_ret * 1000).sort_values(
+        ["p_up", "exp_ret", "_profit", "market", "stock_id"], ascending=[False, False, False, True, True])
+
+
+def _write_ranking_fixture(preopen_fixture):
+    meta = _write(preopen_fixture)
+    root = preopen_fixture.root
+    frame = _snapshot(root).frame.copy()
+    overrides = {
+        "5000": (0.97, 0.03, 100, True),
+        "5101": (0.97, 0.03, 500, True),
+        "5202": (0.97, 0.04, 50, True),
+        "5303": (0.98, 0.01, 100, True),
+        "5404": (0.99, 0.20, 5, False),
+        "5505": (0.96, -0.02, 30, True),
+    }
+    for stock, values in overrides.items():
+        frame.loc[frame.stock_id.eq(stock), ["p_up", "exp_ret", "signal_close", "tradable"]] = values
+    order = frame.sort_values(["p_up", "exp_ret", "market", "stock_id"], ascending=[False, False, True, True])
+    frame["rank"] = pd.Series(range(1, len(frame) + 1), index=order.index)
+    tradable = order.loc[order.tradable]
+    frame["rank_tradable"] = pd.Series(range(1, len(tradable) + 1), index=tradable.index)
+    parquet = root / meta["snapshot"]
+    csv_path = root / meta["snapshot_csv"]
+    frame.to_parquet(parquet, index=False)
+    frame.to_csv(csv_path, index=False, encoding="utf-8")
+    meta.update(snapshot_sha256=hashlib.sha256(parquet.read_bytes()).hexdigest(),
+                snapshot_csv_sha256=hashlib.sha256(csv_path.read_bytes()).hexdigest(),
+                tradable_rows=int(frame.tradable.sum()))
+    (root / "predictions" / "latest.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return meta
 
 
 def _run(scope, model, monkeypatch, tmp_path, source=None):
@@ -130,8 +175,8 @@ def test_duckdb_parquet_bridge_reads_through_the_shared_reader(preopen_fixture, 
     monkeypatch.setattr(preopen_source, "_parquet_engine", lambda: "duckdb")
     choice = preopen_source.choose("auto", "default", D)
     assert choice.active and choice.engine == "duckdb"
-    expected = _snapshot(preopen_fixture.root).top(10)["stock_id"].tolist()
-    assert choice.snapshot.top(10)["stock_id"].tolist() == expected
+    expected = _expected_report_order(_snapshot(preopen_fixture.root))
+    assert choice.snapshot.top(10)["stock_id"].tolist() == expected.loc[expected.tradable, "stock_id"].head(10).tolist()
 
 
 def test_consumer_checks_reject_inconsistent_tradable_rank(preopen_fixture):
@@ -144,7 +189,6 @@ def test_consumer_checks_reject_inconsistent_tradable_rank(preopen_fixture):
     frame.to_parquet(path, index=False)
     latest = preopen_fixture.root / "predictions" / "latest.json"
     info = json.loads(latest.read_text(encoding="utf-8"))
-    import hashlib
     info["snapshot_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     latest.write_text(json.dumps(info), encoding="utf-8")
     assert preopen_source.choose("auto", "default", D).reason == "preopen_rank_inconsistent"
@@ -154,8 +198,11 @@ def test_consumer_checks_reject_inconsistent_tradable_rank(preopen_fixture):
 
 
 def test_predict_shows_preopen_top10_when_snapshot_is_fresh(loaded_scope, model, monkeypatch, tmp_path, preopen_fixture):
-    meta = _write(preopen_fixture)
-    expected_top = _snapshot(preopen_fixture.root).top(10)
+    meta = _write_ranking_fixture(preopen_fixture)
+    source = _snapshot(preopen_fixture.root)
+    expected_pool = _expected_report_order(source)
+    expected_top = expected_pool.loc[expected_pool.tradable].head(10)
+    assert source.top(10)["stock_id"].head(4).tolist() == ["5303", "5202", "5000", "5101"]
     scope = loaded_scope()  # TPEX 落後（T）、TWSE 最新（D）
     captured, payload, html, output, manifest = _run(scope, model, monkeypatch, tmp_path)
     # C0 推論與前瞻帳冊照常執行（備援）。
@@ -165,19 +212,23 @@ def test_predict_shows_preopen_top10_when_snapshot_is_fresh(loaded_scope, model,
     assert context["model_source"] == "preopen"
     assert context["ranking_status"] == "preopen_model_ranking"
     assert context["ranking_status"] not in reporting.NO_STOCK_RANKING_STATUSES
-    assert payload["ranking_policy"] == "preopen_tradable_top10_p_up_then_exp_ret"
+    assert payload["ranking_policy"] == "probability_return_profit_desc_v1"
+    assert payload["profit_shares"] == 1000 and payload["profit_costs_included"] is False
+    assert payload["profit_basis"] == "signal_close_times_expected_return"
+    assert payload["preopen_meta"]["ranking_policy"] == manifest["preopen_meta"]["ranking_policy"] == payload["ranking_policy"]
     assert context["no_stock_specific_model_signal"] is False
     assert context["c0_ranking_status"] in reporting.NO_STOCK_RANKING_STATUSES | {"model_values_displayed_effect_unknown"}
-    # Top10 = 開盤前版可交易母體依 p_up→exp_ret 前 10 名（與 snapshot.top(10) 完全一致）。
+    # 高機率優先，同機率時漲幅優先，再以每張獲利打破同分。
+    assert [row["stock_id"] for row in payload["top10"][:4]] == ["5303", "5202", "5101", "5000"]
     assert [row["stock_id"] for row in payload["top10"]] == expected_top["stock_id"].tolist()
+    assert payload["predictions"][0]["stock_id"] == "5404" and not payload["predictions"][0]["tradable"]
     assert all(row["tradable"] is True for row in payload["top10"])
     assert [row["rank_tradable"] for row in payload["top10"]] == list(range(1, len(expected_top) + 1))
     for row, (_, snap) in zip(payload["top10"], expected_top.iterrows()):
         assert row["probability"] == pytest.approx(snap["p_up"]) and row["expected_return"] == pytest.approx(snap["exp_ret"])
-    # 其餘股票依同排序列在後面。
-    rest = payload["predictions"][len(payload["top10"]):]
-    keys = [(-row["probability"], -row["expected_return"], row["market"], row["stock_id"]) for row in rest]
-    assert keys == sorted(keys)
+        assert row["expected_profit_per_lot"] == pytest.approx(snap["_profit"])
+    assert [row["stock_id"] for row in payload["predictions"]] == expected_pool["stock_id"].tolist()
+    assert [row["source_rank"] for row in payload["predictions"]] == expected_pool["rank"].tolist()
     assert len(payload["predictions"]) == len(STOCK_IDS)
     assert [row["display_order"] for row in payload["predictions"]] == list(range(1, len(STOCK_IDS) + 1))
     # C0 數值保留在每列（備援追溯）。
@@ -192,7 +243,8 @@ def test_predict_shows_preopen_top10_when_snapshot_is_fresh(loaded_scope, model,
         assert (info["run_id"], info["model_sha256"], info["snapshot_sha256"]) == (
             meta["run_id"], meta["model_sha256"], meta["snapshot_sha256"])
     assert payload["preopen_meta"]["signal_date"] == D  # 封存原值，不轉日期格式
-    assert payload["preopen_gate"]["code"] == "recommended_day"
+    assert payload["preopen_gate"] == {"code": "us_up", "label": "前一晚美股收漲",
+                                       "gate_us_up": True, "recommended": None}
     # 基準日以開盤前版訊號日為準；C0 各市場分析日改記為 c0_*。
     assert context["base_session"] == D.replace("-", "")
     assert context["target_session"] == NEXT_D.replace("-", "")
@@ -200,54 +252,123 @@ def test_predict_shows_preopen_top10_when_snapshot_is_fresh(loaded_scope, model,
     assert context["c0_base_session_by_market"] == {"TPEX": T, "TWSE": D}
     assert context["preopen_status"]["expected_signal_date"] == D.replace("-", "")
     # HTML：模型來源、describe 顯示版（只在模型來源區寫一次；結尾「｜模型 <雜湊前 12 碼>」內部識別碼、Top10 上方閘門
-    # 已寫的美股漲跌段，以及與本次摘要相同的訊號日→目標日不重複）、建議日、必要揭露。
-    describe = preopen_source.prepared_reader()[0].describe(meta)
+    # 已寫的美股漲跌段，以及與本次摘要相同的訊號日→目標日不重複）、必要揭露。
+    describe = payload["preopen_meta"]["describe"]
     dates = "｜訊號日 " + D.replace("-", "") + " → 目標日 " + NEXT_D.replace("-", "")
-    shown = re.sub(r"｜美股收漲（建議日）｜模型 [^｜]*$", "", describe.replace(dates, ""))
+    shown = re.sub(r"｜美股收漲｜模型 [^｜]*$", "", describe.replace(dates, ""))
     assert dates in describe and shown != describe and html.count(shown) == 1 and describe not in html
     assert "分析日：" + D.replace("-", "") + "；下一交易日：" + NEXT_D.replace("-", "") + "。" in html
     assert "H1 模型來源：開盤前版" in html
-    assert "建議日：前一晚美股收漲" in html and "非建議日" not in html
-    assert "開盤前版可交易 Top10" in html and "開盤前版不可用" not in html
+    assert "前一晚美股收漲" in html and "建議日" not in html
+    assert "開盤前版可交易 Top10（依上漲機率→預估漲幅%→每張預估獲利）" in html
+    assert "開盤前版不可用" not in html
+    assert '.stock-table{width:auto}' in html and html.count('<div class="stock-table-wrap">') == 2
+    stock_tables = re.findall(r'<table class="stock-table">.*?</table>', html, flags=re.DOTALL)
+    assert len(stock_tables) == 2
+    headers = "".join(f"<th>{label}</th>" for label in ["上漲機率", "預估漲幅%", PROFIT_HEADER, *PRICE_HEADERS])
+    for table in stock_tables:
+        assert headers in table
+        for cells in [("+15,000.00", "500.00", "515.00"), ("-600.00", "30.00", "29.40")]:
+            numbers = "".join(f'<td class="stock-number">{value}</td>' for value in (*cells, "未提供", "未提供"))
+            assert numbers in table
     for text in DISCLOSURE_NUMBERS:
         assert text in html
     assert "命中率不代表交易獲利" in html
-    # 沒有 recipe 欄位的舊快照 → 配方 v1 原文（揭露、閘門、開盤買進字樣都不變）。
+    # 沒有 recipe 欄位的舊快照沿用 v1 歷史證據，明示新榜效果尚未驗證。
     assert "recipe" not in payload["preopen_meta"]
     disclosure = payload["model_disclosure"]
-    assert disclosure["lines"] == V1_LINES and disclosure["source"] == V1_SOURCE
+    assert disclosure["lines"] == V1_LINES[:2] + [OLD_RANKING_SCOPE] + V1_LINES[2:]
+    assert disclosure["source"] == V1_SOURCE
     assert (disclosure["recipe"], disclosure["recipe_entry"]) == (None, "h1pre_final_nogc_xs")
-    assert payload["preopen_gate"]["label"] == V1_GATE[True][1]
-    assert context["trading_effect_status"] == "開盤買進 Top10 保留期平均為負；交易效益未證"
-    assert "命中率指收盤報價方向，不代表交易獲利；隔日開盤買進 Top10 保留期平均為負。" in html
-    # Excel：揭露與閘門文字寫入儲存格，可交易欄位存在。
+    assert context["trading_effect_status"] == REPORT_RANKING_TRADING_EFFECT
     strings = _xlsx_strings(output)
-    for text in ("必要揭露（開盤前版 H1）", "建議日：前一晚美股收漲", "可交易名次", "AUC 0.608", meta["run_id"]):
+    for text in (OLD_RANKING_SCOPE, REPORT_RANKING_TRADING_EFFECT, "前一晚美股收漲"):
+        assert text in html and text in strings
+    for text in ("必要揭露（開盤前版 H1）", "可交易名次", "AUC 0.608", meta["run_id"], "依上漲機率→預估漲幅%→每張預估獲利由高到低"):
         assert text in strings
-    assert "保留期驗證見必要揭露；隔日開盤買進 Top10 保留期平均為負。" in strings
-    assert "命中率指收盤報價方向，不代表交易獲利；隔日開盤買進 Top10 保留期平均為負。" in strings
+    with zipfile.ZipFile(output) as workbook:
+        ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+        styles = ET.fromstring(workbook.read("xl/styles.xml"))
+        formats = {"4": "#,##0.00"}  # Built-in number format, if the writer uses it.
+        formats.update({fmt.get("numFmtId"): fmt.get("formatCode")
+                        for fmt in styles.findall(f"{ns}numFmts/{ns}numFmt")})
+        xfs = styles.find(f"{ns}cellXfs")
+        for name in ("xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"):
+            sheet, cells = _xlsx_sheet(workbook, name)
+            header = next(address for address, value in cells.items() if value == PROFIT_HEADER)
+            assert header.startswith("G")
+            assert [cells[column + header[1:]] for column in "EFGHIJK"] == ["上漲機率", "預估漲幅%", PROFIT_HEADER, *PRICE_HEADERS]
+            cell_defs = {cell.get("r"): cell for cell in sheet.iter(f"{ns}c")}
+            widths = {index: float(col.get("width")) for col in sheet.findall(f"{ns}cols/{ns}col")
+                      for index in range(int(col.get("min")), int(col.get("max")) + 1)}
+            assert widths[5] < 24 and widths[6] < 30 and widths[7] < 25
+            assert all(14 <= widths[index] <= 16 for index in range(8, 12))
+            for stock, amount, actual, estimate in (("5101", 15000, 500, 515), ("5505", -600, 30, 29.4)):
+                code_cell = next(address for address, value in cells.items() if address.startswith("B") and value == stock)
+                row_number = code_cell[1:]
+                for column, expected in zip("GHI", (amount, actual, estimate)):
+                    address = column + row_number
+                    cell = cell_defs[address]
+                    assert cell.get("t", "n") == "n" and float(cells[address]) == pytest.approx(expected)
+                    if column in "HI":
+                        num_fmt = xfs[int(cell.get("s", "0"))].get("numFmtId")
+                        assert formats[num_fmt] == "#,##0.00"
+                assert cells["J" + row_number] == cells["K" + row_number] == "未提供"
+    for text in ("資料日未還原收盤價", "非即時報價", "依漲幅換算的參考值", "除權息日",
+                 "現行模型未提供盤中最高價或最低價預測"):
+        assert text in html and text in strings
+    assert "每張以 1,000 股計" in html and "未扣手續費與稅" in strings
     visible = tmp_path / "visible" / (NEXT_D.replace("-", "") + ".xlsx")
     assert visible.is_file()
     csv_text = (output.parent / "report.csv").read_text(encoding="utf-8-sig")
     assert "可交易名次" in csv_text and "模型來源與必要揭露" in csv_text
+    csv_reader = csv.DictReader(csv_text.splitlines())
+    start = csv_reader.fieldnames.index("預估漲幅%（小數）")
+    assert csv_reader.fieldnames[start:start + 6] == ["預估漲幅%（小數）", PROFIT_HEADER, *PRICE_HEADERS]
+    csv_predictions = [row for row in csv_reader if row["股票代碼"] in STOCK_IDS]
+    csv_profit = {row["股票代碼"]: row[PROFIT_HEADER] for row in csv_predictions}
+    assert csv_profit["5101"] == "+15,000.00" and csv_profit["5505"] == "-600.00"
+    assert [row["股票代碼"] for row in csv_predictions] == expected_pool["stock_id"].tolist()
+    assert [row["股票代碼"] for row in csv_predictions if row["Top10"] == "是"] == expected_top["stock_id"].tolist()
     latest = json.loads((tmp_path / "ns" / "reports" / "latest.json").read_text(encoding="utf-8"))
     assert latest["model_source"] == "preopen" and latest["preopen_run_id"] == meta["run_id"]
 
 
+def test_predict_report_ranking_top10_shows_the_same_dates_as_all_stock_rows(loaded_scope, model, monkeypatch, tmp_path,
+                                                                              preopen_fixture):
+    # 報表排序政策的 top10 是另一份複本：模型來源、資料日、本股目標日、資料提醒要與全股票預測的同一檔相同，
+    # Top10 上方的共同說明才不會退回缺欄位的預設字（Excel「本股目標日 未驗證；未提供」、HTML「本股目標日 未提供；未提供」），
+    # 與同一頁的已證下一交易日互相矛盾。
+    _write_ranking_fixture(preopen_fixture)
+    _, payload, html, output, _ = _run(loaded_scope(), model, monkeypatch, tmp_path)
+    assert payload["ranking_policy"] == "probability_return_profit_desc_v1" and payload["top10"]
+    pool = {(row["market"], row["stock_id"]): row for row in payload["predictions"]}
+    for row in payload["top10"]:
+        assert {key: row.get(key) for key, _ in reporting.DATA_COLUMNS} == {
+            key: pool[(row["market"], row["stock_id"])][key] for key, _ in reporting.DATA_COLUMNS}
+    common = ("各檔共同：資料日 " + D.replace("-", "") + "（模型資料日）；本股目標日 " + NEXT_D.replace("-", "") +
+              "；快照未提供逐股行情日期。")
+    assert reporting._top10_columns(payload)[1] == common and html.count("<p>" + common + "</p>") == 1
+    with zipfile.ZipFile(output) as workbook:
+        _, top = _xlsx_sheet(workbook, "xl/worksheets/sheet1.xml")
+    assert top["A3"] == "已證下一交易日"
+    assert [text for text in top.values() if text.startswith("各檔共同：")] == [common]
+
+
 @pytest.mark.parametrize("recipe,gate,us_status,code,label", [
-    (_ABSENT, False, "ok", "not_recommended_day", "非建議日：歷史 Top10 命中僅約 55%"),
+    (_ABSENT, False, "ok", "us_not_up", "前一晚美股未收漲"),
     (_ABSENT, None, "missing", "unknown", "前一晚美股漲跌未知"),
-    (V2_RECIPE, False, "ok", "not_recommended_day", "非建議日：保留期此條件下 Top10 命中約 49.1%（前一晚美股未收漲）"),
-    (UNKNOWN_RECIPE, False, "ok", "not_recommended_day", "非建議日：前一晚美股未收漲（配方未知：此條件下的保留期命中率未驗證）"),
-], ids=["us_down_not_recommended", "us_missing_unknown", "v2_us_down_not_recommended", "unknown_recipe_us_down"])
-def test_predict_labels_non_recommended_and_unknown_days(loaded_scope, model, monkeypatch, tmp_path, preopen_fixture,
+    (V2_RECIPE, False, "ok", "us_not_up", "前一晚美股未收漲"),
+    (UNKNOWN_RECIPE, False, "ok", "us_not_up", "前一晚美股未收漲"),
+], ids=["us_down", "us_missing", "v2_us_down", "unknown_recipe_us_down"])
+def test_predict_labels_us_status_without_recommendation(loaded_scope, model, monkeypatch, tmp_path, preopen_fixture,
                                                          recipe, gate, us_status, code, label):
     _write(preopen_fixture, recipe=recipe, gate_us_up=gate, us_status=us_status)
     _, payload, html, output, _ = _run(loaded_scope(tpex_index=fx.D_INDEX), model, monkeypatch, tmp_path)
     assert payload["model_source"] == "preopen"
-    assert payload["preopen_gate"]["code"] == code
+    assert payload["preopen_gate"]["code"] == code and payload["preopen_gate"]["recommended"] is None
     assert label in html and label in _xlsx_strings(output)
-    assert "建議日：前一晚美股收漲" not in html
+    assert "建議日" not in html
 
 
 def test_predict_discloses_recipe_v2_numbers(loaded_scope, model, monkeypatch, tmp_path, preopen_fixture):
@@ -259,31 +380,28 @@ def test_predict_discloses_recipe_v2_numbers(loaded_scope, model, monkeypatch, t
         assert container["preopen_meta"]["recipe"] == V2_RECIPE
         assert (container["model_disclosure"]["recipe"], container["model_disclosure"]["recipe_entry"]) == (
             "h1pre_v2_ens", "h1pre_v2_ens")
-    assert payload["model_disclosure"]["lines"] == list(preopen_source.DISCLOSURE_V2)
     assert payload["model_disclosure"]["source"] == "資料出處：" + str(preopen_source.H1_IMPROVE_REPORT)
-    assert payload["preopen_gate"] == {"gate_us_up": True, "code": "recommended_day", "recommended": True,
-                                       "label": "建議日：前一晚美股收漲（保留期此條件下 Top10 命中 65.3%）"}
-    assert context["trading_effect_status"] == "開盤買進 Top10 保留期平均約為零（約 +0.01%／日）；交易效益未證"
+    assert payload["preopen_gate"] == {"gate_us_up": True, "code": "us_up", "recommended": None,
+                                       "label": "前一晚美股收漲"}
+    assert context["trading_effect_status"] == REPORT_RANKING_TRADING_EFFECT
     strings = _xlsx_strings(output)
-    for text in (*V2_DISCLOSURE_NUMBERS, "建議日：前一晚美股收漲（保留期此條件下 Top10 命中 65.3%）",
-                 "命中率指收盤報價方向，不代表交易獲利；隔日開盤買進 Top10 保留期平均約為零（約 +0.01%／日）。"):
+    for text in (*V2_DISCLOSURE_NUMBERS, OLD_RANKING_SCOPE, "前一晚美股收漲", REPORT_RANKING_TRADING_EFFECT):
         assert text in html and text in strings
-    assert "保留期驗證見必要揭露；隔日開盤買進 Top10 保留期平均約為零（約 +0.01%／日）。" in strings
     for text in V1_ONLY_TEXTS:
         assert text not in html and text not in strings
 
 
-def test_predict_explicit_recipe_v1_keeps_todays_text(loaded_scope, model, monkeypatch, tmp_path, preopen_fixture):
+def test_predict_explicit_recipe_v1_keeps_its_historical_evidence(loaded_scope, model, monkeypatch, tmp_path, preopen_fixture):
     _write(preopen_fixture, recipe=V1_RECIPE)
     _, payload, html, output, manifest = _run(loaded_scope(), model, monkeypatch, tmp_path)
     assert payload["preopen_meta"]["recipe"] == manifest["preopen_meta"]["recipe"] == V1_RECIPE
-    assert payload["model_disclosure"]["lines"] == V1_LINES and payload["model_disclosure"]["source"] == V1_SOURCE
+    assert payload["model_disclosure"]["lines"] == V1_LINES[:2] + [OLD_RANKING_SCOPE] + V1_LINES[2:]
+    assert payload["model_disclosure"]["source"] == V1_SOURCE
     assert payload["model_disclosure"]["recipe"] == "h1pre_final_nogc_xs"
-    assert payload["preopen_gate"]["label"] == V1_GATE[True][1]
-    assert payload["report_context"]["trading_effect_status"] == "開盤買進 Top10 保留期平均為負；交易效益未證"
-    for text in DISCLOSURE_NUMBERS:
-        assert text in html
-    assert "隔日開盤買進 Top10 保留期平均為負。" in _xlsx_strings(output)
+    assert payload["preopen_gate"]["label"] == "前一晚美股收漲"
+    assert payload["report_context"]["trading_effect_status"] == REPORT_RANKING_TRADING_EFFECT
+    for text in (*DISCLOSURE_NUMBERS, OLD_RANKING_SCOPE):
+        assert text in html and text in _xlsx_strings(output)
 
 
 def test_predict_uses_neutral_disclosure_for_unknown_recipe(loaded_scope, model, monkeypatch, tmp_path, preopen_fixture):
@@ -296,12 +414,12 @@ def test_predict_uses_neutral_disclosure_for_unknown_recipe(loaded_scope, model,
     disclosure = payload["model_disclosure"]
     assert (disclosure["recipe"], disclosure["recipe_entry"]) == ("h1pre_v9_future", "unknown")
     assert disclosure["title"] == "必要揭露（開盤前版 H1）"
-    assert payload["preopen_gate"]["code"] == "recommended_day"
-    assert payload["preopen_gate"]["label"] == "建議日：前一晚美股收漲（配方未知：此條件下的保留期命中率未驗證）"
-    assert context["trading_effect_status"] == "開盤買進 Top10 保留期報酬未知（配方未知）；交易效益未證"
+    assert payload["preopen_gate"]["code"] == "us_up"
+    assert payload["preopen_gate"]["label"] == "前一晚美股收漲"
+    assert context["trading_effect_status"] == REPORT_RANKING_TRADING_EFFECT
     strings = _xlsx_strings(output)
     for text in ("「h1pre_v9_future」", "不在本程式已知的配方清單", "資料出處：無（配方「h1pre_v9_future」沒有對應的驗證報告）",
-                 "命中率指收盤報價方向，不代表交易獲利；隔日開盤買進 Top10 保留期報酬未知（配方未知）。"):
+                 REPORT_RANKING_TRADING_EFFECT):
         assert text in html and text in strings
     for text in (*V1_ONLY_TEXTS, "AUC 0.619", "命中 65.3%", "約為零", "H1改良研究報告_20261021.md"):
         assert text not in html and text not in strings
@@ -511,6 +629,104 @@ def test_preopen_top10_holds_only_tradable_rows_when_fewer_than_ten():
         reporting._preopen_rows(broken)
 
 
+def test_report_rankings_keep_nontradable_rows_in_full_pool_and_do_not_estimate_c0_profit(monkeypatch):
+    frame = pd.DataFrame([
+        dict(stock_id="1000", market="TWSE", probability=0.99, expected_return=0.02, expected_profit_per_lot=2000,
+             tradable=True, rank_tradable=1, preopen_display_rank=2, model_source="preopen"),
+        dict(stock_id="1001", market="TWSE", probability=0.60, expected_return=0.08, expected_profit_per_lot=8000,
+             tradable=True, rank_tradable=2, preopen_display_rank=3, model_source="preopen"),
+        dict(stock_id="1002", market="TWSE", probability=1.0, expected_return=0.15, expected_profit_per_lot=15000,
+             tradable=False, rank_tradable=None, preopen_display_rank=1, model_source="preopen"),
+        dict(stock_id="1003", market="TWSE", probability=0.55, expected_return=0.20,
+             tradable=None, rank_tradable=None, preopen_display_rank=4, model_source="c0"),
+    ])
+    rows, top = reporting._preopen_rows(frame, ranking_policy="probability_return_profit_desc_v1")
+    assert [row["stock_id"] for row in rows] == ["1002", "1000", "1001", "1003"]
+    assert [row["stock_id"] for row in top] == ["1000", "1001"]
+    assert [row["display_order"] for row in top] == [1, 2]
+
+    monkeypatch.setattr(reporting, "_attach_report_comparisons", lambda *args: None)
+    context = _preopen_context(model_source="c0", ranking_status="model_values_displayed_effect_unknown",
+                               preopen_meta=None)
+    def report(predictions, ctx):
+        return reporting.prepare_payload(predictions, pd.DataFrame(), {}, {},
+                                         pd.Timestamp("2026-10-23T00:00:00Z"), ctx)
+
+    c0 = frame.iloc[:2].assign(model_source="c0", signal_close=[100, 1000])
+    payload = report(c0, context)
+    assert payload["ranking_policy"] == "probability_return_profit_desc_v1"
+    assert [row["stock_id"] for row in payload["predictions"]] == ["1000", "1001"]
+    assert all(row["expected_profit_per_lot"] is None for row in payload["predictions"])
+    assert "獲利未提供" in payload["profit_note"]
+    tied = report(c0.assign(probability=0.5, expected_return=0.0),
+                  dict(context, ranking_status="all_tied_predictions"))
+    assert tied["ranking_policy"] == "stable_market_code_display_only_no_stock_ranking_signal"
+    assert [row["stock_id"] for row in tied["predictions"]] == ["1000", "1001"]
+
+
+def test_report_ranking_top10_rows_carry_the_date_display_of_the_same_stock_in_the_full_pool():
+    # 報表排序政策的 top10 是展示序號重編的複本（不可交易股排在全部股票表前面）；日期顯示欄位要與全部股票表的同一檔相同，
+    # 共同說明不得退回缺欄位的預設字（未驗證／未提供）。
+    frame = pd.DataFrame([
+        dict(stock_id="1002", probability=1.0, expected_return=0.15, expected_profit_per_lot=15000,
+             tradable=False, rank_tradable=None, preopen_display_rank=1),
+        dict(stock_id="1000", probability=0.99, expected_return=0.02, expected_profit_per_lot=2000,
+             tradable=True, rank_tradable=1, preopen_display_rank=2),
+        dict(stock_id="1001", probability=0.60, expected_return=0.08, expected_profit_per_lot=8000,
+             tradable=True, rank_tradable=2, preopen_display_rank=3),
+    ]).assign(market="TWSE", model_source="preopen", signal_close=100.0, snapshot_signal_date="2026-11-12",
+              analysis_asof="2026-11-12", target_session_date="2026-11-13")
+    context = _preopen_context(analysis_asof="2026-11-12", base_session="2026-11-12", target_session="2026-11-13",
+                               calendar_verified=True)
+    context["preopen_meta"]["ranking_policy"] = "probability_return_profit_desc_v1"
+    payload = reporting.prepare_payload(frame, pd.DataFrame(), {}, {}, pd.Timestamp("2026-11-13T00:00:00Z"), context)
+    assert payload["ranking_policy"] == "probability_return_profit_desc_v1"
+    pool = {row["stock_id"]: row for row in payload["predictions"]}
+    assert [(row["stock_id"], row["display_order"]) for row in payload["top10"]] == [("1000", 1), ("1001", 2)]
+    assert [pool[stock]["display_order"] for stock in ("1002", "1000", "1001")] == [1, 2, 3]
+    for row in payload["top10"]:
+        shown = {key: row.get(key) for key, _ in reporting.DATA_COLUMNS}
+        assert shown == {key: pool[row["stock_id"]][key] for key, _ in reporting.DATA_COLUMNS}
+        assert shown == {"model_source_text": "開盤前版", "data_date_text": "20261112（模型資料日）",
+                         "target_date_text": "20261113", "data_reminder": "快照未提供逐股行情日期"}
+    assert reporting._top10_columns(payload)[1] == (
+        "各檔共同：資料日 20261112（模型資料日）；本股目標日 20261113；快照未提供逐股行情日期。")
+
+
+def test_price_projection_uses_each_row_source_date_and_does_not_invent_prices():
+    base = {"model_source": "preopen", "snapshot_signal_date": "20261109", "data_date_text": "20261110",
+            "signal_close": 23.1, "expected_return": 0.005968067950957916, "expected_profit_per_lot": 137.86,
+            "rank_tradable": 1, "expected_high_price": 99, "expected_low_price": 1}
+    rows = [
+        base,
+        dict(base, signal_close=30, expected_return=-0.02, data_date_text="20261109（快照訊號日）"),
+        dict(base, model_source="c0", signal_close=100),
+        dict(base, signal_close=None),
+        dict(base, signal_close=0),
+        dict(base, expected_return=-1.01),
+        dict(base, signal_close=1e308, expected_return=10),
+        dict(base, snapshot_signal_date=None, date=None),
+    ]
+    payload = {"predictions": rows, "top10": [base], "preopen_meta": {"signal_date": "20261110"},
+               "profit_note": "按訊號日未還原收盤價與預估漲幅估算"}
+    original = deepcopy(payload)
+    view = reporting.with_report_prices(payload)
+    estimates = view["predictions"]
+    assert payload == original
+    assert view["top10"] == [estimates[0]]
+    assert estimates[0]["data_date_text"] == estimates[1]["data_date_text"] == "20261109（模型資料日）"
+    assert estimates[0]["data_date_close_price"] == 23.1
+    assert estimates[0]["expected_close_price"] == pytest.approx(23.23786236966713)
+    assert estimates[1]["expected_close_price"] == pytest.approx(29.4)
+    assert [row["expected_close_price"] for row in estimates[2:]] == [None] * 6
+    assert [row["data_date_close_price"] for row in estimates[2:]] == [None, None, None, 23.1, 1e308, None]
+    assert all(row["expected_high_price"] is None and row["expected_low_price"] is None for row in estimates)
+    for prior, projected in zip(rows, estimates, strict=True):
+        assert [projected[key] for key in ("expected_return", "expected_profit_per_lot", "rank_tradable")] == [
+            prior[key] for key in ("expected_return", "expected_profit_per_lot", "rank_tradable")]
+    assert view["profit_note"] == "按資料日未還原收盤價與預估漲幅估算"
+
+
 def test_html_shows_snapshot_declared_target_only_when_calendar_unverified(tmp_path):
     row = dict(stock_id="2330", market="TWSE", name="台積電", probability=0.6, expected_return=0.01,
                tradable=True, rank_tradable=1, display_order=1)
@@ -546,16 +762,13 @@ def test_check_preopen_reports_availability_and_fails_only_when_required(preopen
     assert files == [stem + ".csv", stem + ".parquet", "predictions/latest.json"]
 
 
-@pytest.mark.parametrize("recipe,label", [
-    (_ABSENT, "建議日：前一晚美股收漲（保留期此條件下 Top10 命中 63.5%）"),
-    (V2_RECIPE, "建議日：前一晚美股收漲（保留期此條件下 Top10 命中 65.3%）"),
-    (UNKNOWN_RECIPE, "建議日：前一晚美股收漲（配方未知：此條件下的保留期命中率未驗證）"),
-], ids=["v1_absent_recipe", "v2", "unknown_recipe"])
-def test_check_preopen_gate_text_follows_snapshot_recipe(preopen_fixture, capsys, recipe, label):
+@pytest.mark.parametrize("recipe", [_ABSENT, V2_RECIPE, UNKNOWN_RECIPE],
+                         ids=["v1_absent_recipe", "v2", "unknown_recipe"])
+def test_check_preopen_reports_neutral_us_status(preopen_fixture, capsys, recipe):
     _write(preopen_fixture, recipe=recipe)
     summary = app.check_preopen(D)
-    assert summary["status"] == "available" and summary["gate"]["code"] == "recommended_day"
-    assert summary["gate"]["label"] == label
+    assert summary["status"] == "available" and summary["gate"]["code"] == "us_up"
+    assert summary["gate"]["label"] == "前一晚美股收漲" and summary["gate"]["recommended"] is None
     if recipe is _ABSENT:
         assert "recipe" not in summary["preopen_meta"]
     else:

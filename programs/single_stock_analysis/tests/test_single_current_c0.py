@@ -172,6 +172,7 @@ def current_case(monkeypatch, tmp_path):
         calls.append(('selected-context', 'single'))
         return context
     monkeypatch.setattr(single.selected, 'load_selected_context', selected_context)
+    monkeypatch.setattr(single.selected, 'load_selected_resolution_context', selected_context)
     monkeypatch.setattr(single.contract, 'load_c0_published_context', load_context)
     monkeypatch.setattr(single.contract, 'load_c0_published_panel', load_panel)
     monkeypatch.setattr(single.contract, 'process_c0_forward', process_forward)

@@ -138,7 +138,7 @@ def _definition(**action_overrides: object) -> dict[str, object]:
             "dont_stop_on_idle_end": True,
         },
         "publication_contract": {
-            "source": "D:\\TWStockData\\program_data\\mix\\reports\\LATEST_C0_RUN.json",
+            "source": "D:\\TWStockData\\report\\MIX\\LATEST_C0_RUN.json",
             "required_pointer_schema": "mix-stock-daily-c0-current-report-v1",
             "required_status": "limited_baseline_effect_unverified",
             "required_official": True,
@@ -1122,7 +1122,7 @@ class MixC0PointerTests(unittest.TestCase):
         self.assertEqual(verifier.MIX_C0_POINTER_NAME, "LATEST_C0_RUN.json")
         self.assertFalse(hasattr(verifier, "MIX_LATEST_PRODUCTION_POINTER_NAME"))
         self.assertFalse(hasattr(verifier, "MIX_LATEST_REPORT_POINTER_NAME"))
-        self.assertEqual(verifier._retained_paths()["mix_c0_pointer"], Path(r"D:\TWStockData\program_data\mix\reports\LATEST_C0_RUN.json"))
+        self.assertEqual(verifier._retained_paths()["mix_c0_pointer"], Path(r"D:\TWStockData\report\MIX\LATEST_C0_RUN.json"))
 
     def test_valid_current_report_passes_and_shows_data_time(self) -> None:
         build_c0_fixture(self.reports)
@@ -1368,6 +1368,22 @@ class MixC0DeliveryEvidenceTests(unittest.TestCase):
         self.assertTrue(evidence["pass"], evidence.get("reason"))
         self.assertEqual(evidence["fingerprint"], fingerprint)
         self.assertEqual(evidence["message_counts"], {"summary": 1, "document": 4})
+
+    def test_current_sender_excel_only_receipt_passes(self) -> None:
+        build_c0_fixture(self.reports)
+        fingerprint = write_delivery_state(self.reports, self.state_path)
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        entry = state["deliveries"][fingerprint]
+        entry["messages"] = [
+            message for message in entry["messages"]
+            if message["key"].startswith(("summary:", "MIX C0 excel:"))
+        ]
+        entry["sent_items"] = [message["key"] for message in entry["messages"]]
+        _write_json(self.state_path, state)
+
+        evidence = self.evidence()
+        self.assertTrue(evidence["pass"], evidence.get("reason"))
+        self.assertEqual(evidence["message_counts"], {"summary": 1, "document": 1})
 
     def test_missing_state_is_not_yet_delivered_warning(self) -> None:
         build_c0_fixture(self.reports)

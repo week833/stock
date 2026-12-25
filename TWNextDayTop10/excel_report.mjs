@@ -81,7 +81,7 @@ const DISPLAY_TEXT = {
     "model_activation_epoch": "模型啟用批次", "data_time": "資料時間",
     "daily_requirements_binding": "資料需求識別", "actual_model_inputs": "實際模型輸入",
     "forward_binding": "共同前瞻紀錄", "active_model_binding": "現役模型識別",
-    "preopen_model_ranking": "開盤前版可交易 Top10（依收漲機率→預估報酬排序）",
+    "preopen_model_ranking": "開盤前版可交易 Top10",
     "preopen_hgb_classifier_calibrated": "開盤前版直方圖梯度提升方向模型（校準後）",
     "preopen_hgb_regressor_calibrated": "開盤前版直方圖梯度提升報酬模型（校準後）",
     "preopen_predicted": "開盤前版已預測",
@@ -175,6 +175,8 @@ if (context.effective_profile !== 'C0' || context.horizon !== 1 || context.price
 const modelSource = data.model_source ?? context.model_source ?? 'c0';
 if (!['c0', 'preopen'].includes(modelSource)) throw new Error(`H1 模型來源無效：${modelSource}`);
 const preopen = modelSource === 'preopen';
+const rankedByReturn = data.ranking_policy === 'expected_return_desc_v1';
+const rankedByProfit = data.ranking_policy === 'probability_return_profit_desc_v1';
 const preopenMeta = data.preopen_meta ?? context.preopen_meta ?? null;
 const preopenStatus = data.preopen_status ?? context.preopen_status ?? {};
 const gate = data.preopen_gate ?? context.preopen_gate ?? null;
@@ -244,13 +246,23 @@ const status = row => {
   const reason = row.reason ?? row.exclusion_reason ?? row.status ?? '未提供原因';
   return human(reason, '其他排除原因（原始紀錄保留）');
 };
-// 欄位：[鍵, 標題, 欄寬]。前六欄固定（E/F 為機率與報酬），Top10 與全股票預測各自取用（同 reporting.py）。
-const COLUMNS = [['display_order', '展示序號', 13], ['stock_id', '股票代碼', 16], ['name', '股票名稱', 24], ['market', '市場', 12],
-  ['probability', '下一交易日收漲機率', 24], ['expected_return', '下一交易日調整後收盤報酬', 30],
-  ...(preopen ? [['tradable', '可交易', 12], ['rank_tradable', '可交易名次', 14]] : []),
-  ['model_source_text', '模型來源', 22], ['data_date_text', '資料日', 28], ['target_date_text', '本股目標日', 28], ['data_reminder', '資料提醒', 65]];
-const STATUS_COLUMN = ['status', '分析狀態／排除原因', 62];
+// 欄位：[鍵, 標題, 欄寬]。E/F 為機率與漲幅，有獲利時 G 為獲利，價格欄接在其後。
+const PRICE_COLUMNS = [
+  ['data_date_close_price', '資料日收盤價（元）', 16], ['expected_close_price', '預估收盤價（元）', 15],
+  ['expected_high_price', '預估最高價（元）', 15], ['expected_low_price', '預估最低價（元）', 15],
+];
+const COLUMNS = [['display_order', '展示序號', 10], ['stock_id', '股票代碼', 12], ['name', '股票名稱', 16], ['market', '市場', 10],
+  ['probability', '上漲機率', 14], ['expected_return', '預估漲幅%', 12],
+  ...(data.profit_note ? [['expected_profit_per_lot', '每張預估獲利（元）', 18]] : []),
+  ...(data.price_display_note ? PRICE_COLUMNS : []),
+  ...(preopen ? [['tradable', '可交易', 10], ['rank_tradable', '可交易名次', 12]] : []),
+  ['model_source_text', '模型來源', 16], ['data_date_text', '資料日', 18], ['target_date_text', '本股目標日', 18], ['data_reminder', '資料提醒', 40]];
+const STATUS_COLUMN = ['status', '分析狀態／排除原因', 40];
 const col = index => String.fromCharCode(64 + index);
+const priceCells = row => Object.fromEntries(PRICE_COLUMNS.map(([key]) => {
+  const value = number(row[key]);
+  return [key, value !== null && value > 0 ? value : '未提供'];
+}));
 function predictionCells(row) {
   const probability = number(row.probability);
   const expectedReturn = number(row.expected_return);
@@ -260,7 +272,8 @@ function predictionCells(row) {
   // Both values are decimals. Excel's percentage format alone performs the
   // display conversion; the original return must never be divided by 100.
   return { display_order: row.display_order, stock_id: String(row.stock_id), name: row.name ?? '未提供', market: market(row.market),
-    probability, expected_return: expectedReturn,
+    probability, expected_return: expectedReturn, expected_profit_per_lot: number(row.expected_profit_per_lot) ?? '未提供',
+    ...priceCells(row),
     tradable: row.tradable === true ? '是' : row.tradable === false ? '否' : '未提供', rank_tradable: number(row.rank_tradable) ?? '—',
     model_source_text: row.model_source_text ?? (row.model_source === 'c0' ? 'C0補充分析' : preopen ? '開盤前版' : 'C0'),
     data_date_text: row.data_date_text ?? '未提供', target_date_text: row.target_date_text ?? '未驗證',
@@ -273,10 +286,12 @@ const missing = coverage.filter(row => !ids.has(`${row.market}:${row.stock_id}`)
 const allColumns = missing.length ? [...COLUMNS, STATUS_COLUMN] : COLUMNS;
 const allRows = [...predictions.map(predictionCells), ...missing.map(row => ({
   display_order: '未提供', stock_id: String(row.stock_id), name: row.name ?? '未提供', market: market(row.market),
-  probability: '未提供', expected_return: '未提供', tradable: '未提供', rank_tradable: '—', model_source_text: '未提供',
+  probability: '未提供', expected_return: '未提供', expected_profit_per_lot: '未提供',
+  ...priceCells({}),
+  tradable: '未提供', rank_tradable: '—', model_source_text: '未提供',
   data_date_text: '未提供', target_date_text: '未驗證', data_reminder: '未提供', status: status(row),
 }))].map(cells => cellsOf(cells, allColumns));
-// Top10：可交易／可交易名次只留在全股票預測（前段必為可交易、名次即展示序號）；全部同值的模型來源欄省略（來源見標題）；
+// Top10：可交易／可交易名次只留在全股票預測；全部同值的模型來源欄省略（來源見標題）；
 // 開盤前版的資料日／本股目標日／資料提醒各檔全部相同時改為表上方一行（C0 各市場日期可能不同，一律保留欄位）。
 const topCells = (data.top10 ?? predictions.slice(0, 10)).map(predictionCells);
 const uniformKeys = ['model_source_text', ...(preopen ? ['data_date_text', 'target_date_text', 'data_reminder'] : [])]
@@ -314,15 +329,37 @@ function writeRows(sheet, firstRow, rows, columns) {
     sheet.getRange(`E${firstRow + 1}:E${lastRow}`).setNumberFormat('0.00%');
     sheet.getRange(`F${firstRow + 1}:F${lastRow}`).setNumberFormat('+0.00%;-0.00%;0.00%');
     sheet.getRange(`E${firstRow + 1}:F${lastRow}`).format.horizontalAlignment = 'right';
+    const numericFormats = [
+      ['expected_profit_per_lot', '+#,##0.00;-#,##0.00;0.00'],
+      ...PRICE_COLUMNS.map(([key]) => [key, '#,##0.00']),
+    ];
+    for (const [key, numberFormat] of numericFormats) {
+      if (!columns.some(([name]) => name === key)) continue;
+      const column = at(key);
+      const cells = sheet.getRange(`${column}${firstRow + 1}:${column}${lastRow}`);
+      cells.setNumberFormat(numberFormat);
+      cells.format.horizontalAlignment = 'right';
+    }
     if (columns.some(([key]) => key === 'tradable')) {
       sheet.getRange(`${at('tradable')}${firstRow + 1}:${at('tradable')}${lastRow}`).format.horizontalAlignment = 'center';
       sheet.getRange(`${at('rank_tradable')}${firstRow + 1}:${at('rank_tradable')}${lastRow}`).setNumberFormat('0');
       sheet.getRange(`${at('rank_tradable')}${firstRow + 1}:${at('rank_tradable')}${lastRow}`).format.horizontalAlignment = 'right';
     }
-    for (const key of ['data_reminder', 'status']) {
-      if (columns.some(([name]) => name === key)) sheet.getRange(`${at(key)}${firstRow + 1}:${at(key)}${lastRow}`).format.wrapText = true;
+    const wrappedKeys = new Set(['name', 'model_source_text', 'data_date_text', 'target_date_text', 'data_reminder', 'status']);
+    const wrappedColumns = columns.map(([key, , width], index) => ({ key, width, index }))
+      .filter(({ key }) => wrappedKeys.has(key));
+    for (const { key } of wrappedColumns) {
+      const column = at(key);
+      sheet.getRange(`${column}${firstRow + 1}:${column}${lastRow}`).format.wrapText = true;
     }
     sheet.getRange(`A${firstRow + 1}:${lastCol}${lastRow}`).format.rowHeight = 42;
+    rows.forEach((values, index) => {
+      const lines = Math.max(1, ...wrappedColumns.map(({ width, index: colIndex }) =>
+        Math.ceil(textUnits(values[colIndex]) / Math.max(width - 2, 1))));
+      const height = Math.min(409, lines * 17 + 8);
+      const row = firstRow + 1 + index;
+      if (height > 42) sheet.getRange(`A${row}:${lastCol}${row}`).format.rowHeight = height;
+    });
   }
 }
 // 研究展示頁：標題、日期、排序說明、資料時間提示，接著模型來源（開盤前版說明／美股閘門／必要揭露，或回退原因與原因詳情），
@@ -347,7 +384,7 @@ const timeHint = `${dataTime.badge ? `【${dataTime.badge}】` : ''}${[
 // 訊號日已是分析日或已在該註記時，訊號日→目標日也不列。
 function shownNote(text) {
   let shown = text.replace(/｜模型 [0-9A-Fa-f]*(?=；|｜|$)/, '');
-  if (gate?.label) shown = shown.replace(/｜美股(?:收漲（建議日）|未收漲（非建議日）|漲跌未知)(?=；|｜|$)/, '');
+  if (gate?.label) shown = shown.replace(/｜美股(?:收漲(?:（建議日）)?|未收漲(?:（非建議日）)?|漲跌未知)(?=；|｜|$)/, '');
   const signals = [day8(context.base_session)];
   const targets = [day8(context.target_session)];
   const reminder = /日期提醒：沿用開盤前版原目標日 (\d{8})/.exec(shown);
@@ -365,9 +402,18 @@ const shownSourceNote = preopen ? shownNote(sourceNote) : sourceNote;
 const targetMismatch = /^snapshot target_date (\S*) != C0 verified next session (\S+)$/.exec(String(preopenStatus.detail ?? ''));
 const fallbackDetail = !preopenStatus.detail ? ''
   : targetMismatch ? `快照目標日 ${day8(targetMismatch[1])}／已驗證下一交易日 ${day8(targetMismatch[2])}` : String(preopenStatus.detail);
-const banners = [{ text: preopen ? '展示順序：開盤前版可交易Top10與其餘快照股票保留原排序；快照未收錄但有可用資料者，另列C0補充分析，不混入Top10。'
+const profitOrder = '依上漲機率→預估漲幅%→每張預估獲利由高到低';
+const banners = [{ text: preopen ? (rankedByProfit
+  ? '展示順序：' + profitOrder + '；Top10 限可交易股票。全股票預測另列 C0 補充分析。'
+  : rankedByReturn
+  ? '展示順序：依預估漲幅%由高到低；Top10 限可交易股票。全股票預測另列 C0 補充分析。'
+  : '展示順序：開盤前版可交易Top10與其餘快照股票保留原排序；快照未收錄但有可用資料者，另列C0補充分析，不混入Top10。')
   : noStockRanking ? '無個股排序訊號；展示序號與前十檔不表示較佳。'
+  : rankedByProfit ? '展示順序：' + profitOrder + '；排序效果與交易效益未驗。'
+  : rankedByReturn ? '依預估漲幅%由高到低展示；排序效果與交易效益未驗。'
   : '展示順序依模型數值；排序效果與交易效益未驗。', color: '#000000', height: 42 }];
+if (data.profit_note) banners.push({ text: String(data.profit_note), color: '#000000', height: 36 });
+if (data.price_display_note) banners.push({ text: String(data.price_display_note), color: '#000000', height: 42 });
 if (timeHint) banners.push({ text: timeHint, bold: Boolean(dataTime.not_latest), color: dataTime.not_latest ? '#C00000' : '#000000', height: 30 });
 if (preopen) {
   banners.push({ text: shownSourceNote, bold: true, color: '#000000', height: 48 });
@@ -486,6 +532,7 @@ const lineageRows = [['資料來源與限制', '說明'],
   ['公司行動資料', human(meta.corporate_actions_status ?? 'unknown')],
   ...(fieldsMissing.length ? [['未提供欄位', fieldsMissing.map(field => human(field, '其他必要欄位')).join('、')]] : []),
   ['前瞻校準', forwardCalibration()],
+  ...(data.price_display_note ? [['價格欄說明', String(data.price_display_note)]] : []),
   ['使用限制', '僅供研究；正式資格、排序效果與交易效益尚未確認。資料部分完成或未確認時，不表示限制已解除。'
     + (preopen ? `${HIT_RATE_NOTE}；隔日${tradingEffect}。` : '')],
   ['原始報告資料', '完整紀錄保留於原始報告資料檔（report.json）。']];

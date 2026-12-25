@@ -26,7 +26,18 @@ CHECK_ENV.cmd 另以唯讀方式檢查開盤前版快照是否可用（較舊只
 
 CHECK_ENV.cmd 驗共用 C0 模型、現行契約採納與六核心來源 context，不建立 price panel、不推論或寫前瞻帳冊。缺少專案環境時只提示明確執行 SETUP_ENV.cmd；入口不自動安裝或替換其他專案環境。
 
-輸出 JSON、CSV、Excel、HTML及manifest。H1 是調整後收盤到同市場下一交易日收盤的方向與報酬；沒有預測 OHLC／原始價格。future交易日未驗時日期維持空值，報告清楚標示H1，不猜工作日。
+### 預估最高價／最低價（區間模型，2026-11-21 起）
+
+開盤前版啟用時，報告的「預估最高價（元）」「預估最低價（元）」由區間模型填入；C0 模式與估計不可用時維持「未提供」。
+
+- 區間模型由 MIX 持有，Top10 只讀：程式 `D:\MIX All\src\mixstock\range_head.py`，模型由 `D:\TWStockData\program_data\mix\range_head\current.json` 指向。`range_source.py` 以路徑載入該模組，餵入本次已讀取的已發布行情（`inputs["panel"]`），所以 Top10 與 MIX 對同一檔、同一天顯示相同的兩個價格。
+- 一律以快照訊號日為準：訊號日之後的行情不納入，沿用較舊快照時仍是該訊號日的估計。只填該股行情最新日等於訊號日的開盤前版列；歷史不足 20 個交易日的股票、行情落後的市場、快照外補列的 C0 列留空。
+- 換算：最高＝資料日收盤價 ×（1＋預估漲幅＋上方幅度），最低＝資料日收盤價 ×（1＋預估漲幅−下方幅度），都限制在 ±10% 內，並保證最低 ≤ 預估收盤 ≤ 最高。這是中位估計，實際最高、最低各約有一半機會超出，不是保證區間。
+- 選用功能：模組、模型或行情不可用，或計算失敗時，兩欄留空、報告照常產生；原因記在報告脈絡的 `range_head`（status、reason、module_sha256、model_sha256、attached_rows、asof）。有任何一列填入時，價格欄說明的最後一句改為區間估計的讀法。
+- 停用：把 `current.json` 改名（MIX 同時停用），或把環境變數 `TOP10_RANGE_HEAD_MODULE` 指向不存在的路徑（只停用 Top10）。`TOP10_RANGE_HEAD_MODULE`／`TOP10_RANGE_HEAD_ROOT` 另供隔離 QA 與測試改用其他模組與模型資料夾。
+- 模型說明與驗證數字見 `D:\TWStockData\program_data\stock_daily_c0\candidates\range_head_20261121\report\區間模型_說明_20261121.md`。
+
+輸出 JSON、CSV、Excel、HTML及manifest。H1 是調整後收盤到同市場下一交易日收盤的方向與報酬；H1 模型本身沒有預測 OHLC／原始價格（預估最高、最低價另由上節的區間模型估計）。future交易日未驗時日期維持空值，報告清楚標示H1，不猜工作日。
 
 個股必須具253個真市場位置、完整正有限close、當前普通股身分及既有native品質。缺價、新股缺歷史、跨市場或基準異常只排除受影響股票並保存原因；全池無合格股票會失敗，不補0、不延長歷史湊資料。
 

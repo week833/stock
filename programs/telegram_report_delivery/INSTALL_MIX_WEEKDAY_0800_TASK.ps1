@@ -73,7 +73,7 @@ function Assert-Definition {
     }
 
     $publication = $Definition.publication_contract
-    if ([string]$publication.source -cne 'D:\TWStockData\program_data\mix\reports\LATEST_C0_RUN.json' -or
+    if ([string]$publication.source -cne 'D:\TWStockData\report\MIX\LATEST_C0_RUN.json' -or
         [string]$publication.required_pointer_schema -cne 'mix-stock-daily-c0-current-report-v1' -or
         [string]$publication.required_status -cne 'limited_baseline_effect_unverified' -or
         $publication.required_official -ne $true -or

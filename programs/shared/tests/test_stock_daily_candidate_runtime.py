@@ -245,6 +245,99 @@ def test_training_cache_superset_serves_same_head_single_stock_without_scan(seal
     assert all(binding["reader"] == "consumer_sealed_cache" for binding in reported["snapshot"]["query_bindings"].values())
 
 
+def test_selected_single_reuses_date_tokens_and_checked_cache_digest(sealed_case, monkeypatch):
+    seeded = load(sealed_case)
+    manifests = {Path(binding["consumer_cache"]["manifest_path"])
+        for binding in seeded["snapshot"]["query_bindings"].values()}
+    bare_reads, stable_checks, day_calls, formatted_dates = [], [], [], []
+    original_sha, original_check, original_day = runtime._sha_file, runtime._read_plan_file, runtime._day
+    datetime_accessor = type(pd.Series(pd.to_datetime(["2026-10-15"])).dt)
+    original_strftime = datetime_accessor.strftime
+
+    def counted_sha(path):
+        if Path(path) in manifests:
+            bare_reads.append(Path(path))
+        return original_sha(path)
+
+    def counted_check(root, path, kind, expected=None):
+        if kind == "consumer":
+            stable_checks.append((Path(path), expected is not None))
+        return original_check(root, path, kind, expected)
+
+    def counted_day(value):
+        day_calls.append(value)
+        return original_day(value)
+
+    def counted_strftime(accessor, date_format):
+        values = original_strftime(accessor, date_format)
+        if date_format == "%Y-%m-%d":
+            formatted_dates.append(len(values))
+        return values
+
+    monkeypatch.setattr(runtime, "_sha_file", counted_sha)
+    monkeypatch.setattr(runtime, "_read_plan_file", counted_check)
+    monkeypatch.setattr(runtime, "_day", counted_day)
+    monkeypatch.setattr(datetime_accessor, "strftime", counted_strftime)
+    monkeypatch.setattr(sealed_case.context["sources"], "iter_artifact_rows",
+        lambda *args: pytest.fail("a verified cache hit must not fall back"))
+    assert manifests
+
+    def selected(**kwargs):
+        return runtime.load_candidate_inputs(["6488"], context=sealed_case.context,
+            cache_dir=sealed_case.root / "cache", horizons=(1, 63), read_only=True, **kwargs)
+
+    baseline = selected()
+    baseline_day_calls, baseline_checks = len(day_calls), list(stable_checks)
+    baseline_formatted = sum(formatted_dates)
+    assert len(bare_reads) == 2 * len(manifests)
+    assert len(baseline_checks) == 2 * len(manifests)
+    bare_reads.clear()
+    stable_checks.clear()
+    day_calls.clear()
+    formatted_dates.clear()
+
+    with runtime.selected_read_session():
+        result = selected()
+        assert len(bare_reads) == len(manifests)
+        assert stable_checks == baseline_checks
+        date_frames = result["source_frames"]
+        saved = sum(len(frame) for route, frame in date_frames.items()
+            if route not in runtime.GLOBAL_ROUTES and {"stock_id", "date"}.issubset(frame))
+        saved += sum(len(date_frames[route]) for route in ("finmind_price_adj", "official_market_daily"))
+        assert saved > 0 and baseline_day_calls - len(day_calls) == saved
+        assert baseline_formatted - sum(formatted_dates) == len(result["panel"]) > 0
+        replay = selected(read_plan=baseline["read_plan"])
+
+    assert len(sealed_case.feature_calls) == 4  # seed, baseline, selected, independent replay
+    for actual in (result, replay):
+        for key in ("read_plan", "source_manifest", "data_quality_assessments", "coverage"):
+            assert actual[key] == baseline[key]
+        pd.testing.assert_frame_equal(actual["panel"], baseline["panel"])
+        pd.testing.assert_frame_equal(actual["prepared"]["features"], baseline["prepared"]["features"])
+        for route, frame in baseline["source_frames"].items():
+            pd.testing.assert_frame_equal(actual["source_frames"][route], frame)
+    assert result["panel"]["session_date"].max() == "2026-10-15"
+
+
+def test_selected_single_rejects_cache_manifest_change_after_rows(sealed_case, monkeypatch):
+    seeded = load(sealed_case)
+    manifest = Path(seeded["snapshot"]["query_bindings"]["finmind_per"]["consumer_cache"]["manifest_path"])
+    original = runtime._iter_cache_rows
+
+    def change_after_rows(base, document, **kwargs):
+        yield from original(base, document, **kwargs)
+        if document["identity"]["route_id"] == "finmind_per":
+            manifest.write_bytes(manifest.read_bytes() + b"\n")
+
+    monkeypatch.setattr(runtime, "_iter_cache_rows", change_after_rows)
+    monkeypatch.setattr(sealed_case.context["sources"], "iter_artifact_rows",
+        lambda *args: pytest.fail("changed cache manifest must not fall back"))
+    with runtime.selected_read_session(), pytest.raises(runtime.CandidateRuntimeError, match="read_plan_file_changed"):
+        runtime.load_candidate_inputs(["2330"], context=sealed_case.context,
+            cache_dir=sealed_case.root / "cache", horizons=(63,), read_only=True)
+    assert len(sealed_case.feature_calls) == 1
+
+
 def test_changed_artifact_hash_cannot_reuse_old_consumer_rows(sealed_case, monkeypatch):
     import stock_query_projection as projection
     load(sealed_case, allow_full_scan=True)

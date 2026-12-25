@@ -22,6 +22,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 SCHEMA = "stock-report-comparison-v1"
+SINGLE_STOCK_POLICY = "single-stock-comparison-v2"
 CENTRAL_ROOT = Path(r"D:\TWStockData\shared_market_data")
 COLUMNS = ("項目", "資料期間", "本期值", "比較", "解讀", "資料日期")
 _TZ = timezone(timedelta(hours=8))
@@ -309,23 +310,30 @@ def _projection_rows(root, entry, stocks, head_sha, consumer_temp_root):
         _LOG.info("comparison_read route=%s mode=verified_projection", entry["route_id"])
 
 
-def _collect(root, entry, stocks, signal, *, rows=None):
-    route, grouped = entry["route_id"], {stock: {} for stock in stocks}
-    valuation = {stock: {} for stock in stocks} if route == "finmind_per" else None
-    availability_cutoff = None
-    if rows is None:
-        rows = _verified_rows(root, entry)
-    for row in rows:
-        stock = str(row.get("stock_id", row.get("證券代號", row.get("data_id", "")))).strip()
-        if stock not in grouped:
-            continue
-        day = _day(row.get("date", row.get("資料日期", row.get("period_end"))))
-        if day is None or day > signal:
-            continue
-        if availability_cutoff is None:
-            availability_cutoff = datetime.combine(signal, time.max, tzinfo=_TZ)
-        if not _visible_before_cutoff(row, signal, availability_cutoff):
-            continue
+class _RouteCollection:
+    """Accumulate rows for one signal date in the source's original order."""
+
+    def __init__(self, route, stocks, signal, *, single_stock_cutoff=None, single_stock_clock=None):
+        self.route = route
+        self.signal = signal
+        self.grouped = {stock: {} for stock in stocks}
+        self.valuation = {stock: {} for stock in stocks} if route == "finmind_per" else None
+        self.availability_cutoff = single_stock_cutoff
+        self.single_stock_clock = single_stock_clock
+
+    def add(self, stock, day, row):
+        if day is None or day > self.signal:
+            return
+        if self.single_stock_clock is not None:
+            late, _ = self.single_stock_clock(row, self.availability_cutoff)
+            if late:
+                return
+        else:
+            if self.availability_cutoff is None:
+                self.availability_cutoff = datetime.combine(self.signal, time.max, tzinfo=_TZ)
+            if not _visible_before_cutoff(row, self.signal, self.availability_cutoff):
+                return
+        route, grouped, valuation = self.route, self.grouped, self.valuation
         if valuation is not None:
             for field, aliases in (("per", ("per", "PER")), ("pbr", ("pbr", "PBR"))):
                 value = _num(row, *aliases)
@@ -342,10 +350,10 @@ def _collect(root, entry, stocks, signal, *, rows=None):
                 series["first"] = min(series["first"], day)
                 if day >= series["last"]:
                     series.update(last=day, current=value, row=row)
-            continue
+            return
         account = str(row.get("type", ""))
         if route in {"finmind_financial_statements", "finmind_balance_sheet", "finmind_cash_flows_statement"} and account not in _ACCOUNTS:
-            continue
+            return
         if route == "finmind_month_revenue":
             key = (row.get("revenue_year", row.get("month_revenue_year")), row.get("revenue_month", row.get("month_revenue_month")))
         else:
@@ -373,15 +381,64 @@ def _collect(root, entry, stocks, signal, *, rows=None):
                 by_level[old_key[2]].append(old_key)
             keep = {key for keys in by_level.values() for key in sorted(keys, key=lambda value: value[0])[-2:]}
             grouped[stock] = {key: value for key, value in grouped[stock].items() if key in keep}
-    if valuation is not None:
-        return {stock: [{"_valuation_stats": values}] if values else [] for stock, values in valuation.items()}
-    return {stock: list(values.values()) for stock, values in grouped.items()}
+
+    def result(self):
+        if self.valuation is not None:
+            return {stock: [{"_valuation_stats": values}] if values else [] for stock, values in self.valuation.items()}
+        return {stock: list(values.values()) for stock, values in self.grouped.items()}
+
+
+def _collect(root, entry, stocks, signal, *, rows=None, single_stock_cutoff=None, single_stock_clock=None):
+    collection = _RouteCollection(entry["route_id"], stocks, signal,
+                                  single_stock_cutoff=single_stock_cutoff, single_stock_clock=single_stock_clock)
+    if rows is None:
+        rows = _verified_rows(root, entry)
+    add = collection.add
+    for row in rows:
+        stock = str(row.get("stock_id", row.get("證券代號", row.get("data_id", "")))).strip()
+        if stock in collection.grouped:
+            day = _day(row.get("date", row.get("資料日期", row.get("period_end"))))
+            add(stock, day, row)
+    return collection.result()
+
+
+def _collect_dates(root, entry, stocks_by_date):
+    collections = {signal: _RouteCollection(entry["route_id"], stocks, signal)
+                   for signal, stocks in stocks_by_date.items()}
+    dates_by_stock = defaultdict(list)
+    for signal, stocks in stocks_by_date.items():
+        for stock in stocks:
+            dates_by_stock[stock].append(signal)
+    errors = {}
+    with closing(_verified_rows(root, entry)) as rows:
+        for row in rows:
+            stock = str(row.get("stock_id", row.get("證券代號", row.get("data_id", "")))).strip()
+            signals = dates_by_stock.get(stock)
+            if not signals:
+                continue
+            day = _day(row.get("date", row.get("資料日期", row.get("period_end"))))
+            for signal in signals:
+                collection = collections.get(signal)
+                if collection is not None:
+                    try:
+                        collection.add(stock, day, row)
+                    except Exception as exc:
+                        errors[signal] = _error_text(exc)
+                        del collections[signal]
+    # Exhausting the iterator verifies the entire source, including the tail, before any date uses its rows.
+    return collections, errors
 
 
 def _metric(block, key, label, period, current, unit, comparison, interpretation, row, **details):
     item = {"id": key, "current_value": current, "unit": unit,
             "項目": label, "資料期間": period, "本期值": _value(current, unit),
             "比較": comparison, "解讀": interpretation, "資料日期": _source_dates(row), **details}
+    if block.get("comparison_policy") == SINGLE_STOCK_POLICY:
+        item["source_timestamps"] = {field: row[field] for field in (
+            "available_at", "available_time", "available_at_utc", "source_publication_time",
+            "published_at", "published_at_utc", "announcement_time", "source_close_at", "create_time",
+            "_shared_collected_at",
+        ) if row.get(field) is not None}
     block["metrics"].append(item)
     return item
 
@@ -600,21 +657,160 @@ def _tdcc(block, rows, entry):
         if level and value is not None and not row.get("_comparison_conflict"):
             unit = "%" if "占集保庫存數比例%" in row else _unit(row, "holding_percentage", entry)
             groups[level][_day(row.get("資料日期", row.get("date")))] = (value, unit, row)
-    for level, series in sorted(groups.items()):
+    single_stock = block.get("comparison_policy") == SINGLE_STOCK_POLICY
+    levels = sorted(groups, key=lambda level: (_number(level) is None, _number(level) or 0, level)) if single_stock else sorted(groups)
+    for level in levels:
+        series = groups[level]
         days = sorted(series)
         current, unit, row = series[days[-1]]
         weekly = len(days)>1 and (days[-1]-days[-2]).days == 7
         previous = series[days[-2]][0] if len(days)>1 and series[days[-2]][1] == unit else None
         delta = current-previous if previous is not None else None
-        _metric(block, "tdcc_" + level, "集保持股分級 " + level, _d8(days[-1]), current, unit,
+        label = "集保持股分級 " + level
+        interpretation = "只比較相同持股級距；需留意股本與級距定義變更，不把大戶稱為主力或推論交易。"
+        details = {}
+        if single_stock:
+            statistic = {16: ("adjustment", "差異數調整"), 17: ("total", "合計")}.get(_number(level))
+            details = {"holding_level": level, "holding_bucket": statistic is None,
+                       "tdcc_row_kind": statistic[0] if statistic else "holding_bucket"}
+            if statistic:
+                label = "集保統計：" + statistic[1] + "（原代碼 " + level + "）"
+                interpretation = "原始統計列，不是個別持股級距，不併入持股級距加總或變動解讀。"
+        _metric(block, "tdcc_" + level, label, _d8(days[-1]), current, unit,
             ("前週" if weekly else "前次觀測（非完整週比較）") + " " + (_d8(days[-2]) if len(days)>1 else "未提供") + "：" + _fmt(previous) + "；變化 " + _fmt(delta) + (" 個百分點" if unit == "%" else "（原單位）"),
-            "只比較相同持股級距；需留意股本與級距定義變更，不把大戶稱為主力或推論交易。", row,
-            previous_value=previous, delta=delta, weekly_comparable=weekly)
+            interpretation, row, previous_value=previous, delta=delta, weekly_comparable=weekly, **details)
+
+
+def _error_text(error):
+    return re.sub(r"[0-9a-fA-F]{64}", "（來源識別見資料檔）", str(error))[:180]
+
+
+def _new_blocks(stocks, signal, *, pinned):
+    return {stock: {"schema": SCHEMA, "stock_id": stock, "signal_date": signal.isoformat(),
+        "source_head_sha256": None, "source_pin_mode": "analysis_pinned_head" if pinned else "newly_pinned_for_comparison",
+        "historical_publication_verified": False, "metrics": [], "notes": [
+            "當期基本面比較不代表回測時已公開；缺值、舊資料與原預測均保留，不改排序或評分。"]} for stock in stocks}
+
+
+def _bind_head(blocks, digest, *, pinned):
+    for block in blocks.values():
+        block["source_head_sha256"] = digest
+        if not pinned:
+            block["notes"].append("比較另行讀取中央來源快照；分析來源未提供，不宣稱與分析或模型同一來源。")
+
+
+def _note(blocks, text):
+    for block in blocks.values():
+        block["notes"].append(text)
+
+
+def _finish_notes(blocks):
+    for block in blocks.values():
+        block["notes"] = list(dict.fromkeys(block["notes"]))
+
+
+def _route_entries(document):
+    entries = defaultdict(list)
+    for entry in document["datasets"]:
+        if isinstance(entry, dict):
+            entries[entry.get("route_id")].append(entry)
+    return entries
+
+
+_METRIC_HANDLERS = {"finmind_month_revenue": _revenue, "finmind_per": _valuation,
+                    "finmind_institutional": _flows, "finmind_margin": _margin,
+                    "tdcc_share_distribution_raw": _tdcc}
+
+
+def _append_route(entry, name, grouped, blocks):
+    route = entry["route_id"]
+    for stock, rows in grouped.items():
+        block = blocks[stock]
+        if rows:
+            # Compute into a private block so a route failure cannot discard earlier data.
+            addition = {"metrics": [], "notes": []}
+            if block.get("comparison_policy") == SINGLE_STOCK_POLICY:
+                addition["comparison_policy"] = SINGLE_STOCK_POLICY
+            _METRIC_HANDLERS.get(route, _financial)(addition, rows, entry)
+            for metric in addition["metrics"]:
+                metric["source_route"] = route
+                metric["source_object_sha256"] = entry["sha256"]
+            block["metrics"].extend(addition["metrics"])
+            block["notes"].extend(addition["notes"])
+        else:
+            block["notes"].append(name + "沒有訊號日前可見的本股資料，原預測與其他數值保留。")
+        if str(entry.get("status", "")).upper() not in {"SUCCESS", "COMPLETE"}:
+            block["notes"].append(name + "來源狀態 " + str(entry.get("status", "UNKNOWN")) + "；可讀部分保留，不宣稱完整。")
+
+
+def _stock_ids(values):
+    return tuple(dict.fromkeys(str(stock).strip() for stock in values if str(stock).strip()))
+
+
+def build_comparisons_by_date(stocks_by_day, *, central_root=None, head_sha) -> dict[str, dict]:
+    """Stream each route once for the supplied immutable head, with independent date filters."""
+    if head_sha is None:
+        raise ValueError("多日期比較需要已固定的中央來源清單")
+    stocks_by_date = {}
+    for day, stock_ids in stocks_by_day.items():
+        signal = _day(day)
+        if signal is None:
+            raise ValueError("比較訊號日必須是有效日期，不能使用電腦今天代替")
+        stocks = _stock_ids(stock_ids)
+        stocks_by_date[signal] = tuple(dict.fromkeys((*stocks_by_date.get(signal, ()), *stocks)))
+    blocks_by_date = {signal: _new_blocks(stocks, signal, pinned=True) for signal, stocks in stocks_by_date.items()}
+    result = {signal.isoformat(): blocks for signal, blocks in blocks_by_date.items()}
+    active_dates = {signal: stocks for signal, stocks in stocks_by_date.items() if stocks}
+    if not active_dates:
+        return result
+    try:
+        root = Path(central_root or CENTRAL_ROOT).resolve(strict=True)
+        digest, document = _head(root, head_sha)
+    except Exception as exc:
+        for blocks in blocks_by_date.values():
+            _note(blocks, "歷史比較不可得：" + _error_text(exc))
+        return result
+    for blocks in blocks_by_date.values():
+        _bind_head(blocks, digest, pinned=True)
+    entries = _route_entries(document)
+    for route, name in _ROUTES.items():
+        if len(entries[route]) != 1:
+            for blocks in blocks_by_date.values():
+                _note(blocks, name + "比較不可得：來源未提供或物件不唯一。")
+            continue
+        entry = entries[route][0]
+        try:
+            collections, errors = _collect_dates(root, entry, active_dates)
+        except Exception as exc:
+            for blocks in blocks_by_date.values():
+                _note(blocks, name + "比較不可得：" + _error_text(exc))
+            continue
+        for signal, detail in errors.items():
+            _note(blocks_by_date[signal], name + "比較不可得：" + detail)
+        for signal in collections:
+            blocks = blocks_by_date[signal]
+            try:
+                _append_route(entry, name, collections[signal].result(), blocks)
+            except Exception as exc:
+                _note(blocks, name + "比較不可得：" + _error_text(exc))
+        collections.clear()
+    for blocks in blocks_by_date.values():
+        _finish_notes(blocks)
+    return result
 
 
 def build_comparisons(stock_ids, signal_date, *, central_root=None, head_sha=None,
-                      use_verified_projection=False, consumer_temp_root=None) -> dict[str, dict]:
+                      use_verified_projection=False, consumer_temp_root=None,
+                      single_stock_cutoff=None, single_stock_clock=None) -> dict[str, dict]:
     """Serialize cache misses; verified projection reads require explicit opt-in."""
+    if single_stock_cutoff is not None or single_stock_clock is not None:
+        if (not isinstance(single_stock_cutoff, datetime) or single_stock_cutoff.utcoffset() is None
+                or not callable(single_stock_clock) or single_stock_cutoff.astimezone(_TZ).date() != _day(signal_date)):
+            raise ValueError("個股比較需要同一報告資料日的具時區截點與發布時點規則")
+        return _build_comparisons(stock_ids, signal_date, central_root=central_root, head_sha=head_sha,
+                                  use_verified_projection=use_verified_projection, consumer_temp_root=consumer_temp_root,
+                                  single_stock_cutoff=single_stock_cutoff.astimezone(_TZ),
+                                  single_stock_clock=single_stock_clock)
     with _CACHE_LOCK:
         return _build_comparisons(stock_ids, signal_date, central_root=central_root, head_sha=head_sha,
                                   use_verified_projection=use_verified_projection,
@@ -622,27 +818,31 @@ def build_comparisons(stock_ids, signal_date, *, central_root=None, head_sha=Non
 
 
 def _build_comparisons(stock_ids, signal_date, *, central_root=None, head_sha=None,
-                       use_verified_projection=False, consumer_temp_root=None):
+                       use_verified_projection=False, consumer_temp_root=None,
+                       single_stock_cutoff=None, single_stock_clock=None):
     """Stream each selected immutable route once for the entire stock batch."""
-    stocks = tuple(dict.fromkeys(str(stock).strip() for stock in stock_ids if str(stock).strip()))
+    stocks = _stock_ids(stock_ids)
     signal = _day(signal_date)
     if signal is None:
         raise ValueError("比較訊號日必須是有效日期，不能使用電腦今天代替")
-    blocks = {stock: {"schema": SCHEMA, "stock_id": stock, "signal_date": signal.isoformat(),
-        "source_head_sha256": None, "source_pin_mode": "analysis_pinned_head" if head_sha is not None else "newly_pinned_for_comparison",
-        "historical_publication_verified": False, "metrics": [], "notes": [
-            "當期基本面比較不代表回測時已公開；缺值、舊資料與原預測均保留，不改排序或評分。"]} for stock in stocks}
+    blocks = _new_blocks(stocks, signal, pinned=head_sha is not None)
+    single_stock = single_stock_cutoff is not None
+    collect_options = {}
+    if single_stock:
+        collect_options = {"single_stock_cutoff": single_stock_cutoff, "single_stock_clock": single_stock_clock}
+        for block in blocks.values():
+            block["comparison_policy"] = SINGLE_STOCK_POLICY
+            block["availability_cutoff"] = single_stock_cutoff.isoformat()
     if not stocks:
         return blocks
     try:
         root = Path(central_root or CENTRAL_ROOT).resolve(strict=True)
         digest, document = _head(root, head_sha)
     except Exception as exc:
-        for block in blocks.values():
-            block["notes"].append("歷史比較不可得：" + re.sub(r"[0-9a-fA-F]{64}", "（來源識別見資料檔）", str(exc))[:180])
+        _note(blocks, "歷史比較不可得：" + _error_text(exc))
         return blocks
     cache_key = (str(root), digest, signal.isoformat(), head_sha is not None, use_verified_projection)
-    cached = _RESULT_CACHE.get(cache_key, {})
+    cached = {} if single_stock else _RESULT_CACHE.get(cache_key, {})
     remaining = tuple(stock for stock in stocks if stock not in cached)
     if not remaining:
         _RESULT_CACHE.move_to_end(cache_key)
@@ -650,49 +850,25 @@ def _build_comparisons(stock_ids, signal_date, *, central_root=None, head_sha=No
     all_stocks = stocks
     stocks = remaining
     blocks = {stock: blocks[stock] for stock in stocks}
-    for block in blocks.values():
-        block["source_head_sha256"] = digest
-        if head_sha is None:
-            block["notes"].append("比較另行讀取中央來源快照；分析來源未提供，不宣稱與分析或模型同一來源。")
-    entries = defaultdict(list)
-    for entry in document["datasets"]:
-        if isinstance(entry, dict):
-            entries[entry.get("route_id")].append(entry)
-    handlers = {"finmind_month_revenue": _revenue, "finmind_per": _valuation,
-                "finmind_institutional": _flows, "finmind_margin": _margin,
-                "tdcc_share_distribution_raw": _tdcc}
+    _bind_head(blocks, digest, pinned=head_sha is not None)
+    entries = _route_entries(document)
     for route, name in _ROUTES.items():
         if len(entries[route]) != 1:
-            for block in blocks.values():
-                block["notes"].append(name + "比較不可得：來源未提供或物件不唯一。")
+            _note(blocks, name + "比較不可得：來源未提供或物件不唯一。")
             continue
         entry = entries[route][0]
         try:
             if use_verified_projection:
                 with closing(_projection_rows(root, entry, stocks, digest, consumer_temp_root)) as rows:
-                    grouped = _collect(root, entry, stocks, signal, rows=rows)
+                    grouped = _collect(root, entry, stocks, signal, rows=rows, **collect_options)
             else:
-                grouped = _collect(root, entry, stocks, signal)
-            for stock, rows in grouped.items():
-                block = blocks[stock]
-                if rows:
-                    # Compute into a private block so a route failure cannot discard earlier data.
-                    addition = {"metrics": [], "notes": []}
-                    handlers.get(route, _financial)(addition, rows, entry)
-                    for metric in addition["metrics"]:
-                        metric["source_route"] = route
-                        metric["source_object_sha256"] = entry["sha256"]
-                    block["metrics"].extend(addition["metrics"])
-                    block["notes"].extend(addition["notes"])
-                else:
-                    block["notes"].append(name + "沒有訊號日前可見的本股資料，原預測與其他數值保留。")
-                if str(entry.get("status", "")).upper() not in {"SUCCESS", "COMPLETE"}:
-                    block["notes"].append(name + "來源狀態 " + str(entry.get("status", "UNKNOWN")) + "；可讀部分保留，不宣稱完整。")
+                grouped = _collect(root, entry, stocks, signal, **collect_options)
+            _append_route(entry, name, grouped, blocks)
         except Exception as exc:
-            for block in blocks.values():
-                block["notes"].append(name + "比較不可得：" + re.sub(r"[0-9a-fA-F]{64}", "（來源識別見資料檔）", str(exc))[:180])
-    for block in blocks.values():
-        block["notes"] = list(dict.fromkeys(block["notes"]))
+            _note(blocks, name + "比較不可得：" + _error_text(exc))
+    _finish_notes(blocks)
+    if single_stock:
+        return blocks
     combined = dict(cached)
     # Newly built blocks are private; the cache owns them until the defensive return copy.
     combined.update(blocks)

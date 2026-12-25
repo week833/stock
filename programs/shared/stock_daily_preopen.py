@@ -50,7 +50,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import stock_daily_preopen_data as pdata  # noqa: E402
+import stock_daily_preopen_data_v2 as pdata  # noqa: E402
 import stock_daily_preopen_features as pfeat  # noqa: E402
 from stock_daily_preopen_reader import CHIP_ROUTE_LABELS_ZH, CHIP_ROUTES, LATEST_SCHEMA, SNAPSHOT_SCHEMA, root_dir  # noqa: E402
 

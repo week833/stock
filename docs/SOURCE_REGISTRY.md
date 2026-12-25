@@ -79,7 +79,7 @@
 
 ## AI 使用規則
 
-新任務開始時，先讀本文件，再依 source class 選來源：
+選擇或改用資料、程式或研究來源，或判定正式報告可交付性時，依來源分類查本文件及對應權威證據。
 
 ```text
 formal-data       → 只讀中央 receipt / shared_market_data
@@ -90,4 +90,4 @@ reference-only    → 只作 AI／Agent／UI 方法參考，不作交易或推�
 legacy-reference  → 只作相容性研究，不回填正式流程
 ```
 
-遇到來源缺失、manifest SHA 不一致、資料日不符、PIT/freshness 未驗證、Repo dirty 或 reference-only 邊界不清時，應回報 `pending`／`blocked`，停止推論與發布。
+遇到來源缺失、manifest SHA 不一致、資料日不符、PIT/freshness 未驗證、Repo dirty 或 reference-only 邊界不清時，應回報 `pending`／`blocked`，停止依未驗證來源推論、推薦與發布，並只做必要的唯讀診斷。

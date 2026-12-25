@@ -48,6 +48,11 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable, Mapping, Sequence
 
+_SHARED_DIR = Path(__file__).resolve().parents[2] / "shared"
+if str(_SHARED_DIR) not in sys.path:
+    sys.path.insert(0, str(_SHARED_DIR))
+from mix_report_location import MIX_REPORTS_ROOT as MIX_C0_REPORTS_ROOT, report_reference
+
 
 SCHEMA = "cross_system_acceptance_v2"
 DEFAULT_OUTPUT = Path(r"D:\TWStockData\services\acceptance\latest.json")
@@ -57,7 +62,6 @@ DEFAULT_OUTPUT = Path(r"D:\TWStockData\services\acceptance\latest.json")
 # LATEST_REPORT_RUN.json / LATEST_PRODUCTION_RUN.json pointers are never read
 # (not even as a fallback).
 MIX_C0_NAMESPACE_ROOT = Path(r"D:\TWStockData\program_data\mix")
-MIX_C0_REPORTS_ROOT = MIX_C0_NAMESPACE_ROOT / "reports"
 MIX_C0_POINTER_NAME = "LATEST_C0_RUN.json"
 MIX_C0_RUNTIME_POINTER_NAME = "LATEST_C0_RUN_BY_RUNTIME.json"
 MIX_C0_POINTER_SCHEMA = "mix-stock-daily-c0-current-report-v1"
@@ -71,6 +75,10 @@ MIX_C0_ARTIFACT_NAMES = {
     "html": "report.html",
     "input_sources": "published_inputs.json",
     "excel": "MIX_C0.xlsx",
+}
+MIX_C0_SELECTED_ARTIFACT_NAMES = {
+    "h1_selected_forecast": "h1_selected_surface.parquet",
+    "h1_selected_lineage": "h1_selected_surface_lineage.json",
 }
 MIX_C0_ADOPTION_FIELDS = (
     "original_model_feature_contract",
@@ -612,8 +620,9 @@ def _mix_c0_ref(value: object, *, root: Path, expected_name: str, label: str) ->
         check["reason"] = f"{label}_path_missing"
         return None, check
     check["path"] = text
-    path = Path(text)
-    if not path.is_absolute() or not _relative_to(path, root) or not _mix_c0_same_path(path, root / expected_name):
+    try:
+        path, identity_path = report_reference(Path(text), root.absolute(), expected_name)
+    except (OSError, RuntimeError, ValueError):
         check["reason"] = f"{label}_path_not_current_run_ref"
         return None, check
     size = value.get("size")
@@ -632,7 +641,10 @@ def _mix_c0_ref(value: object, *, root: Path, expected_name: str, label: str) ->
     if len(raw) != size or read.get("sha256") != sha:
         check.update({"reason": f"{label}_size_or_sha256_mismatch", "declared_size": size, "actual_size": len(raw), "declared_sha256": sha, "actual_sha256": read.get("sha256")})
         return None, check
-    record: dict[str, object] = {"path": str(path), "size": len(raw), "sha256": str(read.get("sha256")), "identity": read.get("identity")}
+    record: dict[str, object] = {
+        "path": str(path), "identity_path": identity_path, "size": len(raw),
+        "sha256": str(read.get("sha256")), "identity": read.get("identity"),
+    }
     return record, {"label": label, "status": "pass", "blocking": False, "pass": True, **record}
 
 
@@ -938,14 +950,16 @@ def _mix_c0_report_evidence(
     if not isinstance(refs, Mapping) or not isinstance(refs.get("payload"), Mapping):
         result["reason"] = "mix_c0_manifest_payload_ref_missing"
         return result
-    unknown = sorted(set(refs) - set(MIX_C0_ARTIFACT_NAMES))
+    artifact_names = MIX_C0_ARTIFACT_NAMES | MIX_C0_SELECTED_ARTIFACT_NAMES
+    unknown = sorted(refs.keys() - artifact_names.keys())
     if unknown:
         result.update({"reason": "mix_c0_manifest_unknown_artifact_ref", "unknown_artifacts": unknown})
         return result
     artifacts: dict[str, dict[str, object]] = {}
-    for key, name in MIX_C0_ARTIFACT_NAMES.items():
+    for key, name in artifact_names.items():
         if key not in refs:
-            _mix_c0_warning(warnings, "mix_c0_report_artifact_missing", artifact=key)
+            if key in MIX_C0_ARTIFACT_NAMES:
+                _mix_c0_warning(warnings, "mix_c0_report_artifact_missing", artifact=key)
             continue
         record, check = _mix_c0_ref(refs[key], root=run_root, expected_name=name, label=f"mix_c0_{key}")
         if record is None:
@@ -959,6 +973,15 @@ def _mix_c0_report_evidence(
     problem = _mix_c0_header_problem(payload, MIX_C0_PAYLOAD_SCHEMA, "mix_c0_payload", run_id=run_id, asof=asof)
     if problem:
         result["reason"] = problem
+        return result
+    selected_surface = any(
+        isinstance(metadata, Mapping) and metadata.get("model_selection_kind") == "selected_surface"
+        for metadata in (manifest.get("preopen_snapshot"), payload.get("h1_preopen"), payload.get("preopen_meta"))
+    )
+    selected_keys = MIX_C0_SELECTED_ARTIFACT_NAMES.keys()
+    selected_refs = refs.keys() & selected_keys
+    if (selected_surface or selected_refs) and selected_refs != selected_keys:
+        result["reason"] = "mix_c0_selected_surface_refs_incomplete"
         return result
     if "input_sources" in refs and payload.get("input_sources") != refs["input_sources"]:
         result["reason"] = "mix_c0_payload_input_sources_ref_mismatch"
@@ -1018,11 +1041,12 @@ def _mix_c0_report_evidence(
 
 def _mix_c0_delivery_fingerprint(run_id: str, manifest: Mapping[str, object], artifacts: Mapping[str, Mapping[str, object]]) -> str:
     """mix_report_sender dedup identity: run_id + manifest/artifact refs (path, size, sha256)."""
-    refs = [manifest, *(artifacts[key] for key in MIX_C0_ARTIFACT_NAMES if key in artifacts)]
+    artifact_names = MIX_C0_ARTIFACT_NAMES | MIX_C0_SELECTED_ARTIFACT_NAMES
+    refs = [manifest, *(artifacts[key] for key in artifact_names if key in artifacts)]
     body = {
         "schema": MIX_C0_PAYLOAD_SCHEMA,
         "run_id": run_id,
-        "refs": [(str(Path(str(item["path"])).resolve(strict=False)), item["size"], item["sha256"]) for item in refs],
+        "refs": [(item["identity_path"], item["size"], item["sha256"]) for item in refs],
     }
     text = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -1920,7 +1944,7 @@ def _mix_c0_delivery_evidence(
     if (
         str(entry.get("run_id") or "") != run_id
         or entry.get("profile") != "C0"
-        or not _mix_c0_same_path(str(entry.get("manifest_path") or ""), str(manifest.get("path")))
+        or not _mix_c0_same_path(str(entry.get("manifest_path") or ""), str(manifest.get("identity_path")))
         or str(entry.get("manifest_sha256") or "").lower() != str(manifest.get("sha256"))
     ):
         return _blocked(result, "mix_delivery_state_identity_mismatch")
@@ -1947,15 +1971,15 @@ def _mix_c0_delivery_evidence(
         return _blocked(result, "mix_delivery_message_receipt_keys_inconsistent")
     summary_count = sum(1 for key in keys if key.startswith("summary:"))
     document_count = len(keys) - summary_count
-    expected_documents = {
-        str(record.get("sha256"))
-        for record in (manifest, artifacts.get("payload"), artifacts.get("html"), artifacts.get("excel"))
-        if isinstance(record, Mapping)
-    }
-    delivered_documents = {key.rsplit(":", 1)[-1] for key in keys if not key.startswith("summary:")}
-    if summary_count != 1 or document_count < 1:
+    current_documents = {f"MIX C0 excel:{artifacts['excel']['sha256']}"} if "excel" in artifacts else set()
+    legacy_documents = {f"MIX C0 manifest:{manifest['sha256']}"}
+    legacy_documents.update(
+        f"MIX C0 {name}:{artifacts[name]['sha256']}" for name in ("payload", "html", "excel") if name in artifacts
+    )
+    delivered_documents = {key for key in keys if not key.startswith("summary:")}
+    if summary_count != 1:
         return _blocked(result, "mix_delivery_summary_or_document_message_missing")
-    if delivered_documents != expected_documents:
+    if delivered_documents not in (current_documents, legacy_documents):
         return _blocked(result, "mix_delivery_document_receipts_not_current_artifacts")
     if last_complete and last_complete != fingerprint:
         warnings.append(_warning("mix_delivery_last_complete_is_other_report", last_complete_fingerprint=last_complete))

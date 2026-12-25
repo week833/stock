@@ -12,6 +12,9 @@ import pytest
 import single_stock_h63_xs as h63xs
 import single_stock_preopen as preopen
 import stock_candidate_report as report
+import stock_h63_xs_fixture as xs_fixture
+import stock_h63_xs_ledger as xs_ledger
+import stock_h63_xs_reader as xs_reader
 import tw_single_stock_c0 as single
 from stock_h63_xs_fixture import write_fixture
 
@@ -52,14 +55,33 @@ def test_source_precedence_cli_env_config_default(xs_root, monkeypatch):
 
 
 def test_used_block_carries_probability_band_factors_identity(xs_root):
-    write_fixture(xs_root, signal_date="2026-10-16")
+    fixture = write_fixture(xs_root, signal_date="2026-10-16")
     block = h63xs.build_h63_block(STOCK_2330, "2026-10-16")
     assert block["status"] == "used" and block["display_source"] == "u7_xs"
     assert block["p"] == pytest.approx(0.584) and block["relative_strength_zh"] == "相對偏強"
     assert block["rank_eligible"] == 312 and block["eligible_count"] == 3
     assert block["band"]["q10"] == pytest.approx(-0.211) and block["band"]["q90"] == pytest.approx(0.332)
     assert len(block["factors"]) == 7 and all(len(block["identity"][k]) == 64 for k in ("entry_key", "row_sha256"))
+    frame = fixture["frame"]
+    pos, = [i for i, sid in enumerate(frame["stock_id"]) if sid == STOCK_2330["stock_id"]]
+    assert block["identity"]["row_sha256"] == xs_ledger.row_sha256(xs_ledger.row_record(frame, pos))
+    assert block["identity"]["model_sha256"] == fixture["model"]["model_sha256"]
+    assert block["identity"]["rows_sha256"] == xs_ledger.rows_sha256(frame)
+    assert block["signal_date"] == "2026-10-16" and block["universe_rows"] == len(frame)
     assert json.loads(json.dumps(block)) == block  # JSON native
+
+
+def _assert_source_rejected(reason, detail=None, *, stock=STOCK_2330, asof="2026-10-16"):
+    block = h63xs.build_h63_block(stock, asof)
+    assert block["status"] == "fallback" and block["display_source"] == "none"
+    assert block["reason"] == reason
+    assert not {"p", "p_raw", "band", "factors", "rank_eligible", "relative_strength", "score_centred",
+                "eligible_count", "universe_rows", "identity"}.intersection(block)
+    with pytest.raises(h63xs.H63XsRequiredError) as caught:
+        h63xs.build_h63_block(stock, asof, source="xs")
+    assert caught.value.reason == reason
+    if detail is not None:
+        assert caught.value.detail == block["reason_detail"] == detail
 
 
 def test_stale_snapshot_is_noted_and_too_old_falls_back(xs_root):
@@ -71,17 +93,108 @@ def test_stale_snapshot_is_noted_and_too_old_falls_back(xs_root):
     assert old["status"] == "fallback" and old["reason"] == "h63xs_stale" and "p" not in old
 
 
+@pytest.mark.parametrize("asof,lag", [("2026-04-08", 4), ("2026-04-09", 5), ("2026-04-10", 6)])
+def test_weekday_boundary_counts_weekday_holidays(xs_root, asof, lag):
+    # The existing weekday clock counts the April 3 and April 6 holidays, not the weekend.
+    write_fixture(xs_root, signal_date="2026-04-02")
+    if lag == 6:
+        _assert_source_rejected("h63xs_stale", asof=asof)
+        return
+    for source in (None, "xs"):
+        block = h63xs.build_h63_block(STOCK_2330, asof, source=source)
+        assert block["status"] == "used" and block["snapshot_lag_weekdays"] == lag
+        assert block["signal_date"] == "2026-04-02" and block["expected_signal_date"] == asof
+
+
 @pytest.mark.parametrize("stock,reason", [({"stock_id": "9999", "market": "TWSE"}, "h63xs_stock_not_in_snapshot"),
-                                          ({"stock_id": "2330", "market": "TPEX"}, "h63xs_market_mismatch")])
+                                          ({"stock_id": "2330", "market": "TPEX"}, "h63xs_market_mismatch"),
+                                          ({"stock_id": "2330"}, "h63xs_market_mismatch")])
 def test_row_problems_fall_back_without_numbers(xs_root, stock, reason):
     write_fixture(xs_root, signal_date="2026-10-16")
-    block = h63xs.build_h63_block(stock, "2026-10-16")
-    assert block["status"] == "fallback" and block["reason"] == reason
-    assert not any(key in block for key in ("p", "band", "factors", "rank_eligible"))
+    _assert_source_rejected(reason, stock=stock)
 
 
-def test_off_never_reads_and_xs_requires_the_snapshot(xs_root):
-    block = h63xs.build_h63_block(STOCK_2330, "2026-10-16", source="off")
+def test_market_case_and_outside_rank_pool_coverage_are_preserved(xs_root):
+    write_fixture(xs_root)
+    block = h63xs.build_h63_block({"stock_id": "6488", "market": "TPEX"}, "2026-10-16", source="xs")
+    assert block["status"] == "used" and block["market"] == "TPEX"
+    assert not block["eligible"] and block["rank_eligible"] is None
+    assert block["p"] == pytest.approx(0.430) and block["universe_rows"] == len(xs_fixture.FIXTURE_ROWS)
+
+
+@pytest.mark.parametrize("duplicate_market", ["TWSE", "TPEx"])
+def test_snapshot_duplicate_stock_is_ambiguous(xs_root, duplicate_market):
+    sid, _, *values = xs_fixture.FIXTURE_ROWS[0]
+    write_fixture(xs_root, rows=(*xs_fixture.FIXTURE_ROWS, (sid, duplicate_market, *values)))
+    _assert_source_rejected("h63xs_row_invalid", "duplicate_stock_id")
+
+
+@pytest.mark.parametrize("decision_date,detail", [("2026-10-15", "signal_date_mismatch"),
+                                                 (None, "signal_date_invalid")])
+def test_snapshot_row_signal_must_match_header(xs_root, monkeypatch, decision_date, detail):
+    make_frame = xs_fixture._frame
+
+    def frame_with_bad_date(*args):
+        frame = make_frame(*args)
+        frame.loc[frame["stock_id"] == STOCK_2330["stock_id"], "decision_date"] = decision_date
+        return frame
+
+    monkeypatch.setattr(xs_fixture, "_frame", frame_with_bad_date)
+    write_fixture(xs_root)
+    _assert_source_rejected("h63xs_row_invalid", detail)
+
+
+def test_snapshot_model_must_still_be_active(xs_root):
+    fixture = write_fixture(xs_root)
+    active = xs_fixture.write_model(xs_root, b=1.1)
+    assert active["model_sha256"] != fixture["model"]["model_sha256"]
+    _assert_source_rejected("h63xs_model_integrity", "snapshot_model_not_active_or_invalid")
+
+
+@pytest.mark.parametrize("model_sha", [None, "invalid"])
+def test_snapshot_model_sha_must_be_valid(xs_root, monkeypatch, model_sha):
+    record_block = xs_ledger.record_block
+
+    def write_with_bad_model(root, frame, header, **kwargs):
+        header = dict(header, model=dict(header["model"], model_sha256=model_sha))
+        return record_block(root, frame, header, **kwargs)
+
+    monkeypatch.setattr(xs_ledger, "record_block", write_with_bad_model)
+    write_fixture(xs_root)
+    _assert_source_rejected("h63xs_model_integrity", "snapshot_model_not_active_or_invalid")
+
+
+@pytest.mark.parametrize("fault,reason,detail", [
+    ("wrong_stock", "h63xs_row_invalid", "stock_id_mismatch"),
+    ("missing_sha", "h63xs_snapshot_sha_mismatch", "selected_row"),
+    ("changed_p", "h63xs_snapshot_sha_mismatch", "selected_row"),
+    ("changed_p_with_rebuilt_sha", "h63xs_snapshot_sha_mismatch", "selected_row"),
+])
+def test_consumed_row_must_match_verified_parquet(xs_root, monkeypatch, fault, reason, detail):
+    write_fixture(xs_root)
+    get_row = xs_reader.H63XsSnapshot.row
+
+    def wrong_row(snapshot, stock_id):
+        if fault == "wrong_stock":
+            return get_row(snapshot, "2317")
+        row = get_row(snapshot, stock_id)
+        if fault == "missing_sha":
+            row.pop("row_sha256")
+        else:
+            row["p"] = 0.9
+            if fault == "changed_p_with_rebuilt_sha":
+                row.pop("row_sha256")
+                row["row_sha256"] = xs_ledger.row_sha256(row)
+        return row
+
+    monkeypatch.setattr(xs_reader.H63XsSnapshot, "row", wrong_row)
+    _assert_source_rejected(reason, detail)
+
+
+def test_off_never_reads_and_xs_requires_the_snapshot(xs_root, monkeypatch):
+    with monkeypatch.context() as isolated:
+        isolated.setattr(xs_reader, "load_latest", lambda *args, **kwargs: pytest.fail("off read latest"))
+        block = h63xs.build_h63_block(STOCK_2330, "2026-10-16", source="off")
     assert block["status"] == "disabled" and "已暫停顯示" in block["notice"]
     with pytest.raises(h63xs.H63XsRequiredError):
         h63xs.build_h63_block(STOCK_2330, "2026-10-16", source="xs")
@@ -244,14 +357,23 @@ def test_display_line_has_no_bot_path_markers(xs_root):
 
 def test_main_enters_the_h63_overlay_only_for_h63(monkeypatch, tmp_path, xs_root):
     binding = {"schema": "single-stock-selected-runtime-binding-v1", "deployment_binding": {"activation_id": "fixture"}}
+    pinned = object()
+    pin_calls = []
     monkeypatch.setattr(single.selected, "analysis_binding", lambda: binding)
     monkeypatch.setenv(preopen.SOURCE_ENV, "auto")
     seen = []
 
+    def pin(*, h1_source=None, h63_source=None):
+        pin_calls.append((h1_source, h63_source))
+        return pinned
+
     def generate(query, **kwargs):
+        assert kwargs["activation_binding"] is binding
+        assert kwargs["overlay_sources"] is pinned
         seen.append((kwargs["horizons"], report._H63_XS_ATTACHER.get() is not None,
                      report._PREOPEN_H1_ATTACHER.get() is not None))
 
+    monkeypatch.setattr(single.selected, "pin_selected_overlay_sources", pin)
     monkeypatch.setattr(single.selected, "generate_selected_reports", generate)
     base = ["--stock", "2330", "--output-dir", str(tmp_path)]
     assert single.main(1, base) == 0
@@ -259,6 +381,7 @@ def test_main_enters_the_h63_overlay_only_for_h63(monkeypatch, tmp_path, xs_root
     assert single.main(63, [*base, "--both-horizons"]) == 0
     assert single.main(63, [*base, "--h63-source", "legacy"]) == 0
     assert seen == [((1,), False, True), ((63,), True, False), ((1, 63), True, True), ((63,), False, False)]
+    assert pin_calls == [("auto", None), (None, "auto"), ("auto", "auto"), (None, "legacy")]
     assert report._H63_XS_ATTACHER.get() is None
 
 

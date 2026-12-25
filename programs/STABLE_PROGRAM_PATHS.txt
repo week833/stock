@@ -43,7 +43,9 @@ programs\shared\finmind_producer.py
 programs\shared\h63_xs_schedule\H63_XS_SCHEDULE_DEFINITION.json
 programs\shared\h63_xs_schedule\INSTALL_H63_XS_SCHEDULE.ps1
 programs\shared\h63_xs_schedule\REMOVE_H63_XS_SCHEDULE.ps1
+programs\shared\mix_report_location.py
 programs\shared\path_contract.py
+programs\shared\single_stock_report_paths.py
 programs\shared\preopen_schedule\INSTALL_PREOPEN_SCHEDULE.ps1
 programs\shared\preopen_schedule\PREOPEN_SCHEDULE_DEFINITION.json
 programs\shared\preopen_schedule\REMOVE_PREOPEN_SCHEDULE.ps1

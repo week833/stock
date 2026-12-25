@@ -4,7 +4,7 @@
 專用 `.ENV`、Python/.venv、服務 executable 與程式碼仍保留原位；可變資料依
 `D:\TWStockData\config\path_contract.json` 寫入中央 namespace（契約版本主版本 1.x／2.x 照常載入，
 非已知版本只發出警告並記 `path_contract_version_unknown`；其他主版本或格式錯誤仍拒絕）。全市場報告只唯讀載入
-MIX C0 pointer `D:\TWStockData\program_data\mix\reports\LATEST_C0_RUN.json` 及其 manifest 指定的
+MIX C0 pointer `D:\TWStockData\report\MIX\LATEST_C0_RUN.json` 及其 manifest 指定的
 附件，不修改預測、報告或歷史快取。舊的 D-stock 全市場報告傳送（`latest_report_manifest.json`）已退役：
 `telegram_report_sender.py` 只保留 `--configure`／`--check` 憑證工具，`RUN_SEND_LATEST_REPORT.cmd`
 改為轉呼叫 `RUN_SEND_MIX_REPORT.cmd`。
@@ -115,7 +115,7 @@ Token 不會出現在日誌中。
 - task name：`MIX Telegram Report 08-00`
 - canonical entrypoint：`RUN_SEND_MIX_REPORT.cmd`
 - definition：`MIX_WEEKDAY_0800_TASK_DEFINITION.json`
-- central source pointer：`D:\TWStockData\program_data\mix\reports\LATEST_C0_RUN.json`
+- central source pointer：`D:\TWStockData\report\MIX\LATEST_C0_RUN.json`
   （`mix_report_sender.py` 只讀這個 pointer；`LATEST_C0_RUN_BY_RUNTIME.json` 只用來在摘要註明是否有更新的執行；
   舊的 `LATEST_PRODUCTION_RUN.json` 已不再讀取，也不會被當成備援）
 - 排程定義為 Taipei Standard Time、星期一至星期五 08:00，並以 `NO_PAUSE=1` 執行；

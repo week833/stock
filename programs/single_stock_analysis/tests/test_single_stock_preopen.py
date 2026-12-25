@@ -98,20 +98,51 @@ def test_c0_source_docs_require_restart_instead_of_promising_the_old_report():
 
 
 def test_fresh_snapshot_row_is_used_with_ranks_gate_describe_and_disclosure(snapshot_root):
-    meta = write_fixture(snapshot_root, signal_date="2026-10-16", target_date="2026-10-19")
-    block = preopen.build_h1_block(STOCK_6488, "2026-10-16", base_target_date="2026-10-19")
+    import pandas as pd
     import stock_daily_preopen_reader as reader
+
+    stock_ids = ["2330", "2317", "2454", "6488", "3008", "1101"]
+    meta = write_fixture(snapshot_root, stock_ids=stock_ids)
+    path = snapshot_root / meta["snapshot"]
+    frame = pd.read_parquet(path)
+    frame["p_up"] = [0.9, 0.6, 0.6, 0.6, 0.6, 0.6]
+    frame["exp_ret"] = [0.01, 0.04, 0.03, 0.03, 0.03, 0.03]
+    frame["signal_close"] = [100.0, 100.0, 300.0, 200.0, 0.0, 150.0]
+    frame["adj_close"] = 900.0
+    frame["rank"] = [1, 2, 5, 3, 6, 4]
+    frame["rank_tradable"] = [1, 2, 5, 3, None, 4]
+    frame["tradable"] = [True, True, True, True, False, True]
+    frame.to_parquet(path, index=False)
+    meta["snapshot_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    (snapshot_root / "predictions" / "latest.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    block = preopen.build_h1_block(STOCK_6488, "2026-10-16", base_target_date="2026-10-19")
     snap = reader.load_latest(snapshot_root, expected_signal_date="2026-10-16")
     row = snap.row("6488")
     assert block["status"] == "used" and block["display_source"] == "preopen" and block["reason"] is None
     assert block["p_up"] == pytest.approx(row["p_up"]) and block["exp_ret"] == pytest.approx(row["exp_ret"])
-    assert block["rank"] == int(row["rank"]) and block["universe_rows"] == len(snap.frame)
-    assert block["rank_tradable"] == int(row["rank_tradable"])
-    assert block["tradable_rows"] == int(snap.frame["tradable"].sum())
-    assert block["in_tradable_top10"] is (row["rank_tradable"] <= 10)
-    assert block["gate_us_up"] is True and block["gate_us_up_zh"] == "前一晚美股收漲（建議日）"
+    assert block["rank"] == block["rank_tradable"] == 4
+    assert block["row"]["rank"] == block["row"]["rank_tradable"] == row["rank"] == 3
+    assert block["row_rank_source"] == "snapshot"
+    assert block["ranking_policy"] == block["meta"]["ranking_policy"] == "probability_return_profit_desc_v1"
+    assert (block["universe_rows"], block["tradable_rows"]) == (6, 5)
+    assert block["expected_profit_per_lot"] == pytest.approx(6000)
+    assert block["row"]["signal_close"] == 200 and block["row"]["adj_close"] == 900
+    assert "expected_profit_per_lot" not in block["row"]
+    assert block["profit_basis"] == "signal_close_times_expected_return"
+    assert block["profit_shares"] == 1000 and block["profit_costs_included"] is False
+    ranks = {stock_id: preopen.build_h1_block({"stock_id": stock_id}, "2026-10-16") for stock_id in stock_ids}
+    assert [ranks[stock_id]["rank"] for stock_id in stock_ids] == [1, 2, 3, 4, 6, 5]
+    assert ranks["3008"]["expected_profit_per_lot"] is None
+    assert "預估收盤報酬 +3.00%，每張預估獲利（元） +6,000.00" in preopen.display_lines(block)[0]
+    assert block["in_tradable_top10"] is True
+    assert block["gate_us_up"] is True and block["gate_us_up_zh"] == "前一晚美股收漲"
     assert block["us_overnight_status"] == "ok"
-    assert block["describe"] == reader.describe(meta)
+    assert "美股收漲" in block["describe"] and "建議日" not in block["describe"]
+    disclosure = dict(block["disclosure_rows"])
+    assert "上漲機率由高到低" in disclosure["排名依據"] and "本榜未另回測" in disclosure["排名依據"]
+    assert "1,000 股" in disclosure["獲利口徑"] and "未扣手續費與稅" in disclosure["獲利口徑"]
+    assert "舊的機率→漲幅排序（未比獲利）" in dict(block["disclosure_rows"])["可交易 Top10 命中率"]
     assert block["meta"]["run_id"] == meta["run_id"] and block["meta"]["snapshot_sha256"] == meta["snapshot_sha256"]
     assert block["target_date"] == "2026-10-19" and block["target_date_consistent"] is True
     assert block["fixture"] is True
@@ -213,12 +244,13 @@ def test_block_disclosure_follows_the_snapshot_recipe(snapshot_root, case):
         assert block["meta"]["recipe"] == recipe  # _META_KEYS 保留 recipe
     facts, text = block["disclosure"], json.dumps(block["disclosure_rows"], ensure_ascii=False)
     if case in ("absent", "v1"):
-        assert facts == preopen.DISCLOSURE and block["disclosure_rows"] == [list(row) for row in preopen.DISCLOSURE_ROWS]
+        assert facts == preopen.DISCLOSURE
+        assert dict(block["disclosure_rows"])["交易提醒"].startswith("舊的機率→漲幅排序（未比獲利）：")
         assert facts["next_open_buy_top10_mean_daily_return"] < 0
         present, missing = V1_NEEDLES, V2_NEEDLES
     elif case == "v2":
         assert facts == preopen.DISCLOSURE_V2
-        assert block["disclosure_rows"] == [list(row) for row in preopen.DISCLOSURE_ROWS_V2]
+        assert dict(block["disclosure_rows"])["可交易 Top10 預估誤差"].startswith("舊的機率→漲幅排序（未比獲利）：")
         assert (facts["holdout_direction_accuracy"], facts["always_down_accuracy"], facts["holdout_auc"]) == (0.600, 0.561, 0.619)
         assert (facts["us_up_day_tradable_top10_hit_rate"], facts["other_days_tradable_top10_hit_rate"],
                 facts["all_days_tradable_top10_hit_rate"]) == (0.653, 0.491, 0.571)
@@ -240,12 +272,64 @@ def test_block_disclosure_follows_the_snapshot_recipe(snapshot_root, case):
 
 
 def test_stale_fallback_keeps_the_observed_recipe(snapshot_root):
-    write_fixture(snapshot_root, signal_date="2026-10-15")
+    import stock_daily_preopen_reader as reader
+
+    meta = write_fixture(snapshot_root, signal_date="2026-10-15", target_date="2026-10-16")
     _set_recipe(snapshot_root, V2_RECIPE)
     block = preopen.build_h1_block(STOCK_6488, "2026-10-16")
-    assert block["status"] == "used" and block["reason"] is None
-    assert block["meta"]["recipe"] == V2_RECIPE and block["disclosure"]["recipe"] == preopen.RECIPE_V2
-    assert block["signal_date"] == "2026-10-15" and "沿用較舊快照" in block["snapshot_note_zh"]
+    assert block["status"] == "fallback" and block["display_source"] == "c0" and block["reason"] == "preopen_stale"
+    observed = block["observed_meta"]
+    assert observed["recipe"] == V2_RECIPE and observed["target_date_source"] == "fixture"
+    assert all(observed[key] == meta[key] for key in ("run_id", "snapshot", "snapshot_sha256", "model_sha256"))
+    assert observed["snapshot_freshness"]["status"] == "stale"
+    snapshot_row = reader.load_latest(snapshot_root).row("6488")
+    assert block["observed_row"] == _native_json({key: preopen._clean(snapshot_row[key]) for key in preopen._ROW_KEYS})
+    assert not {"p_up", "exp_ret", "rank", "expected_profit_per_lot", "meta", "row", "disclosure"} & block.keys()
+    assert "原訊號日 20261015、原目標日 20261016（已到期）；本次目標日 未確認" in block["notice"]
+    assert "上漲機率" not in preopen.display_lines(block)[0]
+    assert _native_json(block) == block
+
+
+@pytest.mark.parametrize("signal,target,base_target,reason", [
+    ("2026-10-15", "2026-10-19", "20261019", "preopen_stale"),
+    ("2026-10-16", "2026-10-15", None, "preopen_target_expired"),
+    ("2026-10-16", "2026-10-16", None, "preopen_target_expired"),
+    ("2026-10-16", "2026-10-19", "2026-10-20", "preopen_target_mismatch"),
+    ("2026-10-16", "2026-10-20", "2026-10-19", "preopen_target_mismatch"),
+    ("2026-10-16", "2026-10-19", "2026-02-30", "preopen_base_target_invalid"),
+], ids=["older-even-with-same-target", "past-target", "same-day-target",
+        "target-too-early", "target-too-late", "invalid-report-target"])
+def test_preopen_date_conflicts_fall_back_or_fail_in_required_mode(snapshot_root, signal, target, base_target, reason):
+    write_fixture(snapshot_root, signal_date=signal, target_date=target)
+    block = preopen.build_h1_block(STOCK_6488, "20261016", source="auto", base_target_date=base_target)
+    assert (block["status"], block["display_source"], block["reason"]) == ("fallback", "c0", reason)
+    assert block["observed_row"]["target_date"] == target
+    assert not {"p_up", "exp_ret", "signal_date", "target_date"} & block.keys()
+    assert f"原訊號日 {signal.replace('-', '')}、原目標日 {target.replace('-', '')}" in block["notice"]
+    assert ("（已到期）" in block["notice"]) == (target <= "2026-10-16")
+    expected_target = ("未確認" if base_target is None or reason == "preopen_base_target_invalid"
+                       else preopen.cd.display_day(base_target))
+    assert f"本次目標日 {expected_target}" in block["notice"]
+    with pytest.raises(preopen.PreopenRequiredError, match=f"preopen_required_unavailable:{reason}") as caught:
+        preopen.build_h1_block(STOCK_6488, "20261016", source="preopen", base_target_date=base_target)
+    assert caught.value.reason == reason and caught.value.detail == block["reason_detail"]
+
+
+@pytest.mark.parametrize("base_target,consistent", [(None, None), ("20261019", True)])
+def test_current_preopen_row_still_works_without_report_target_or_with_compact_date(snapshot_root, base_target, consistent):
+    write_fixture(snapshot_root, signal_date="2026-10-16", target_date="2026-10-19")
+    block = preopen.build_h1_block(STOCK_6488, "20261016", source="preopen", base_target_date=base_target)
+    assert block["status"] == "used" and block["target_date"] == "2026-10-19"
+    assert block["target_date_consistent"] is consistent
+
+
+def test_preopen_target_in_row_and_snapshot_must_agree_even_without_report_target(snapshot_root):
+    meta = write_fixture(snapshot_root, signal_date="2026-10-16", target_date="2026-10-19")
+    meta["target_date"] = "2026-10-20"
+    (snapshot_root / "predictions" / "latest.json").write_text(json.dumps(meta), encoding="utf-8")
+    block = preopen.build_h1_block(STOCK_6488, "2026-10-16", source="auto")
+    assert block["status"] == "fallback" and block["reason"] == "preopen_row_invalid"
+    assert "p_up" not in block
 
 
 def test_non_tradable_row_has_no_tradable_rank(snapshot_root):
@@ -363,10 +447,11 @@ def test_c0_h1_stale_snapshot_falls_back_with_notice(current_case, snapshot_root
     write_fixture(snapshot_root, signal_date="2026-10-07", target_date="2026-10-08")
     h1 = single.generate_estimate("H1", "6488", output_dir=current_case["output"])
     block = h1["preopen_h1"]
-    assert h1["h1_display_source"] == "preopen" and block["reason"] is None
-    assert block["signal_date"] == "2026-10-07" and block["target_date"] == "2026-10-08"
-    assert "沿用較舊快照" in block["snapshot_note_zh"]
-    assert _sealed(h1["output_json"])["preopen_h1"]["snapshot_note_zh"] == block["snapshot_note_zh"]
+    assert h1["h1_display_source"] == "c0" and block["reason"] == "preopen_stale"
+    assert block["observed_row"]["signal_date"] == "2026-10-07" and block["observed_row"]["target_date"] == "2026-10-08"
+    assert "原訊號日 20261007、原目標日 20261008（已到期）；本次目標日 未確認" in block["notice"]
+    assert h1["prob_up"] == 0.5 and h1["expected_return"] == 0.0
+    assert _sealed(h1["output_json"])["preopen_h1"] == block
 
 
 @pytest.mark.parametrize("recipe", [V2_RECIPE, UNKNOWN_RECIPE], ids=["v2", "unknown"])
@@ -377,24 +462,28 @@ def test_c0_h1_seals_the_recipe_disclosure(current_case, snapshot_root, recipe):
     block = h1["preopen_h1"]
     chosen = preopen.disclosure_for({"recipe": recipe})
     assert block["status"] == "used" and h1["h1_display_source"] == "preopen"
-    assert block["disclosure"] == chosen["facts"] and block["disclosure_rows"] == [list(row) for row in chosen["rows"]]
+    assert block["disclosure"] == chosen["facts"]
+    assert "本榜未另回測" in dict(block["disclosure_rows"])["排名依據"]
     assert h1["prob_up"] == 0.5 and h1["expected_return"] == 0.0  # C0 機器欄位不變
     stored = _sealed(h1["output_json"])
     assert stored["preopen_h1"] == block and stored["preopen_h1"]["meta"]["recipe"] == recipe
     assert stored["verification"]["status"] == "verified"
 
 
-def test_c0_required_preopen_stops_before_any_file(current_case, snapshot_root, capsys):
+@pytest.mark.parametrize("reason", ["preopen_no_latest", "preopen_stale"])
+def test_c0_required_preopen_stops_before_any_file(current_case, snapshot_root, capsys, reason):
+    if reason == "preopen_stale":
+        write_fixture(snapshot_root, signal_date="2026-10-07", target_date="2026-10-08")
     rc = single.main("H1", ["--stock", "6488", "--output-dir", str(current_case["output"]), "--h1-source", "preopen"])
     assert rc == 2
     err = capsys.readouterr().err
-    assert "preopen_required_unavailable:preopen_no_latest" in err
-    assert "已指定 --h1-source preopen，但開盤前版不可用（尚無開盤前版快照）" in err
+    assert f"preopen_required_unavailable:{reason}" in err
+    assert f"已指定 --h1-source preopen，但開盤前版不可用（{preopen.REASON_ZH[reason]}）" in err
     assert not current_case["output"].exists() or not any(current_case["output"].iterdir())
 
 
 def test_c0_source_switch_from_environment_and_cli(current_case, snapshot_root, monkeypatch):
-    write_fixture(snapshot_root, signal_date="2026-10-08")
+    write_fixture(snapshot_root, signal_date="2026-10-08", target_date="2026-10-09")
     monkeypatch.setenv(preopen.SOURCE_ENV, "c0")
     old_behaviour = single.generate_estimate("H1", "6488", output_dir=current_case["output"])
     assert "preopen_h1" not in old_behaviour and "h1_display_source" not in old_behaviour  # c0：不加區塊與顯示來源
@@ -427,8 +516,12 @@ def test_c0_h1_and_both_keep_source_validation(current_case, monkeypatch, horizo
     assert current_case["calls"] == []
 
 
-def test_c0_no_estimate_h1_still_carries_the_preopen_row(current_case, snapshot_root, monkeypatch):
-    write_fixture(snapshot_root, signal_date="2026-10-08")
+@pytest.mark.parametrize("current", [True, False], ids=["current-preopen", "expired-preopen"])
+def test_c0_no_estimate_h1_does_not_promote_expired_preopen(current_case, snapshot_root, monkeypatch, current):
+    if current:
+        write_fixture(snapshot_root, signal_date="2026-10-08", target_date="2026-10-09")
+    else:
+        write_fixture(snapshot_root, signal_date="2026-10-07", target_date="2026-10-08")
     excluded = json.dumps([{"stock_id": "6488", "reason": "stock_price_older_than_asof"}])
 
     def exclusion(*args, **kwargs):
@@ -440,8 +533,13 @@ def test_c0_no_estimate_h1_still_carries_the_preopen_row(current_case, snapshot_
     monkeypatch.setattr(single, "_pdf", lambda path, payload, report_view=None: path.write_bytes(b"%PDF-1.4\n%%EOF\n"))
     h1 = single.generate_estimate("H1", "6488", output_dir=current_case["output"])
     assert h1["estimate_status"] == "no_estimate" and h1["prob_up"] is None and h1["prediction"] is None
-    assert h1["preopen_h1"]["status"] == "used" and h1["h1_display_source"] == "preopen"
-    assert _sealed(h1["output_json"])["preopen_h1"]["p_up"] == h1["preopen_h1"]["p_up"]
+    block = h1["preopen_h1"]
+    assert _sealed(h1["output_json"])["preopen_h1"] == block
+    if current:
+        assert block["status"] == "used" and h1["h1_display_source"] == "preopen"
+    else:
+        assert block["status"] == "fallback" and h1["h1_display_source"] == "c0"
+        assert "p_up" in block["observed_row"] and "p_up" not in block and h1["expected_return"] is None
 
 
 def test_candidate_research_rejects_h1_source():
@@ -495,6 +593,20 @@ def _sign(item):
 
 def _stub_rendering(monkeypatch):
     from types import SimpleNamespace
+
+    def attach_fixture_comparison(item):
+        block = item["report_comparison"]
+        assert block == {
+            "schema": "stock-report-comparison-v1",
+            "stock_id": item["stock"]["stock_id"],
+            "signal_date": item["asof"],
+            "source_head_sha256": item["snapshot_binding"]["head_sha256"],
+            "metrics": [],
+            "notes": ["離線報告夾具未提供比較數字。"],
+        }, "overlay rendering requires its preconfigured offline comparison fixture"
+        return block
+
+    monkeypatch.setattr(report, "attach_report_comparison", attach_fixture_comparison)
     monkeypatch.setattr(report, "_converter", lambda: lambda text: text)
     monkeypatch.setattr(report, "_load_fonts", lambda: SimpleNamespace(check=lambda texts: None))
     monkeypatch.setattr(report, "_check_output_path", lambda *args: None)
@@ -521,7 +633,8 @@ def test_selected_h1_payload_gains_sealed_block_and_valid_digest(formal_payload,
     assert sidecar["payload"]["preopen_h1"] == block
     assert report.validate_candidate_report(item, Path(result["pdf_path"]))["valid"] is True
     text = "\n".join(report._visible_strings(sidecar["sections"]))
-    for needle in ("H1 開盤前版預測（主要顯示）", "可交易母體名次", "前一晚美股收漲（建議日）", "開盤前版必要揭露",
+    for needle in ("H1 開盤前版預測（主要顯示）", "可交易母體名次", "前一晚美股收漲", "開盤前版必要揭露",
+                   "上漲機率由高到低", "舊的機率→漲幅排序（未比獲利）",
                    "59.0%", "63.5%", "命中率不代表交易獲利", "資料出處", "備援對照：C0 基準，單股已啟用選定模型"):
         assert needle in text
     assert report._attach_preopen_h1 and report._PREOPEN_H1_ATTACHER.get() is None
@@ -570,10 +683,17 @@ def test_selected_fallback_notice_and_h63_untouched(formal_payload, snapshot_roo
     assert summary["tables"][0]["title"] == "本股預測（C0 基準，單股已啟用選定模型）"  # 不再有巢狀括號
 
 
-def test_selected_required_preopen_stops_before_rendering(formal_payload, snapshot_root, tmp_path, monkeypatch):
+@pytest.mark.parametrize("dates,reason", [
+    (None, "preopen_no_latest"),
+    (("2026-10-15", "2026-10-16"), "preopen_stale"),
+    (("2026-10-16", "2026-10-20"), "preopen_target_mismatch"),
+], ids=["missing", "expired", "mismatch"])
+def test_selected_required_preopen_stops_before_rendering(formal_payload, snapshot_root, tmp_path, monkeypatch, dates, reason):
     _stub_rendering(monkeypatch)
+    if dates:
+        write_fixture(snapshot_root, signal_date=dates[0], target_date=dates[1])
     item = _sign(copy.deepcopy(formal_payload))
-    with preopen.selected_h1_overlay("preopen"), pytest.raises(preopen.PreopenRequiredError):
+    with preopen.selected_h1_overlay("preopen"), pytest.raises(preopen.PreopenRequiredError, match=reason):
         report.write_candidate_report(item, tmp_path / "reports")
     assert not (tmp_path / "reports").exists() or not any((tmp_path / "reports").iterdir())
 
@@ -616,11 +736,25 @@ def test_real_fonts_cover_every_preopen_string(formal_payload, snapshot_root):
             report._load_fonts().check(report._visible_strings(sections))
 
 
+@pytest.fixture
+def cli_overlay_pins(monkeypatch):
+    monkeypatch.setenv(single.h63xs.SOURCE_ENV, "auto")
+    calls, evidence = [], object()
+
+    def pin(*, h1_source, h63_source):
+        calls.append((h1_source, h63_source))
+        return evidence
+
+    monkeypatch.setattr(single.selected, "pin_selected_overlay_sources", pin, raising=False)
+    return calls, evidence
+
+
 @pytest.mark.parametrize(("horizon", "both_horizons", "expected_horizons"), [
     (1, False, (1,)), (1, True, (1, 63)), (63, True, (1, 63)),
 ])
 def test_main_wraps_selected_generator_with_overlay_only_during_the_call(
-        monkeypatch, tmp_path, horizon, both_horizons, expected_horizons):
+        monkeypatch, tmp_path, cli_overlay_pins, horizon, both_horizons, expected_horizons):
+    pins, evidence = cli_overlay_pins
     seen = []
     resolved, overlays = [], []
     native_resolve, native_overlay = preopen.resolve_source, preopen.selected_h1_overlay
@@ -637,6 +771,7 @@ def test_main_wraps_selected_generator_with_overlay_only_during_the_call(
         return native_overlay(source)
 
     def generate(*args, **kwargs):
+        assert kwargs["overlay_sources"] is evidence
         seen.append((report._PREOPEN_H1_ATTACHER.get() is not None, kwargs["horizons"]))
 
     monkeypatch.setattr(preopen, "resolve_source", resolve)
@@ -648,13 +783,16 @@ def test_main_wraps_selected_generator_with_overlay_only_during_the_call(
     assert single.main(horizon, args) == 0
     assert single.main(horizon, [*args, "--h1-source", "c0"]) == 0
     assert seen == [(True, expected_horizons), (False, expected_horizons)]
+    h63_mode = "auto" if 63 in expected_horizons else None
+    assert pins == [("auto", h63_mode), ("c0", h63_mode)]
     assert overlays == ["auto", "c0"]
     assert resolved == [None, "auto", "c0", "c0"]
     assert report._PREOPEN_H1_ATTACHER.get() is None
 
 
 @pytest.mark.parametrize("source_args", [[], ["--h1-source", "preopen"]])
-def test_selected_h63_never_resolves_h1_source_or_enters_overlay(monkeypatch, tmp_path, source_args):
+def test_selected_h63_never_resolves_h1_source_or_enters_overlay(monkeypatch, tmp_path, cli_overlay_pins, source_args):
+    pins, evidence = cli_overlay_pins
     monkeypatch.setenv(preopen.SOURCE_ENV, "bogus")
     binding = {"schema": "single-stock-selected-runtime-binding-v1", "deployment_binding": {"activation_id": "fixture"}}
     monkeypatch.setattr(single.selected, "analysis_binding", lambda: binding)
@@ -664,6 +802,7 @@ def test_selected_h63_never_resolves_h1_source_or_enters_overlay(monkeypatch, tm
         pytest.fail("H63 must not resolve H1 source or enter its overlay")
 
     def generate(query, **kwargs):
+        assert kwargs["overlay_sources"] is evidence
         seen.append((query, kwargs["horizons"], kwargs["activation_binding"]))
 
     monkeypatch.setattr(preopen, "resolve_source", forbidden)
@@ -672,6 +811,7 @@ def test_selected_h63_never_resolves_h1_source_or_enters_overlay(monkeypatch, tm
     args = ["--stock", "2330", "--output-dir", str(tmp_path), *source_args]
     assert single.main(63, args) == 0
     assert seen == [("2330", (63,), binding)]
+    assert pins == [(None, "auto")]
     assert report._PREOPEN_H1_ATTACHER.get() is None
 
 
@@ -681,9 +821,10 @@ def test_selected_h1_and_both_reject_invalid_h1_source_environment(
     monkeypatch.setenv(preopen.SOURCE_ENV, "bogus")
 
     def forbidden(*args, **kwargs):
-        pytest.fail("invalid H1 source must fail before binding, overlay or generation")
+        pytest.fail("invalid H1 source must fail before binding, pinning, overlay or generation")
 
     monkeypatch.setattr(single.selected, "analysis_binding", forbidden)
+    monkeypatch.setattr(single.selected, "pin_selected_overlay_sources", forbidden, raising=False)
     monkeypatch.setattr(single.selected, "generate_selected_reports", forbidden)
     monkeypatch.setattr(preopen, "selected_h1_overlay", forbidden)
     args = ["--stock", "2330", "--output-dir", str(tmp_path)]
@@ -764,16 +905,44 @@ def test_chips_note_follows_reader_text_and_meta_keeps_freshness(snapshot_root):
 def test_preopen_rows_drop_repeated_describe_parts_but_keep_warnings(snapshot_root):
     write_fixture(snapshot_root, signal_date="2026-10-16", target_date="2026-10-19")
     rows = dict(single._preopen_rows(preopen.build_h1_block(STOCK_6488, "2026-10-16", base_target_date="2026-10-19")))
-    assert rows["前一晚美股"] == "前一晚美股收漲（建議日）"  # 收盤已納入是常態，不另寫
+    assert rows["前一晚美股"] == "前一晚美股收漲"  # 收盤已納入是常態，不另寫
     assert not {"H1 主要來源", "模型說明", "資料註記"} & set(rows)  # describe 沒有其他註記時不列
     write_fixture(snapshot_root, signal_date="2026-10-16", target_date="2026-10-19", us_status="missing",
                   stale_routes=["finmind_margin"])
-    block = preopen.build_h1_block(STOCK_6488, "2026-10-16", base_target_date="2026-10-20")
+    block = preopen.build_h1_block(STOCK_6488, "2026-10-16", base_target_date="2026-10-19")
     rows = dict(single._preopen_rows(block))
-    assert rows["前一晚美股"] == "前一晚美股收漲（建議日）；前一晚美股收盤缺漏（以缺值推論，準確度可能下降）"
+    assert rows["前一晚美股"] == "前一晚美股收漲；前一晚美股收盤缺漏（以缺值推論，準確度可能下降）"
     assert rows["資料註記"] == "美股資料最新日期 20261016｜" + block["chips_note_zh"]
-    assert "日期提醒" in rows
+    assert "日期提醒" not in rows
     assert block["describe"].endswith("｜模型 " + "f" * 12)  # 封存的 describe 原文不變，只在顯示時略過
+
+
+@pytest.mark.parametrize("policy,amount,expected", [
+    ("probability_return_profit_desc_v1", 6000, "+6,000.00"),
+    ("probability_return_profit_desc_v1", -1250, "-1,250.00"),
+    ("probability_return_profit_desc_v1", None, "未提供"),
+    ("expected_return_desc_v1", None, None),
+    (None, None, None),
+])
+def test_h1_profit_row_follows_return_in_both_report_views(snapshot_root, policy, amount, expected):
+    write_fixture(snapshot_root)
+    block = preopen.build_h1_block(STOCK_6488, "2026-10-16")
+    block["ranking_policy"] = policy
+    if policy:
+        block["expected_profit_per_lot"] = amount
+    else:
+        block.pop("expected_profit_per_lot")
+    _, selected_tables, _, _ = report._preopen_h1_view({"horizon_sessions": 1, "preopen_h1": block})
+    for rows, return_label in (
+        (single._preopen_rows(block), "預估收盤報酬（開盤前版，校準後）"),
+        (selected_tables[0]["rows"], "預估收盤報酬（校準後）"),
+    ):
+        names = [row[0] for row in rows]
+        if expected is None:
+            assert "每張預估獲利（元）" not in names
+        else:
+            after_return = names.index(return_label) + 1
+            assert list(rows[after_return]) == ["每張預估獲利（元）", expected]
 
 
 def _c0_report_payload(**overrides):
@@ -823,6 +992,8 @@ def test_c0_pdf_h1_used_lists_each_fact_once(snapshot_root, tmp_path, monkeypatc
                    "比較樣本筆數（全部／排除持平）\n1,100／1,000", "模型訓練資料日：20260930。",
                    "H1 開盤前版（HGB，含前一晚美股；主要顯示）＋ C0 基準（備援）｜下一個市場交易日收盤估計｜上櫃"):
         assert needle in text, needle
+    expected_profit = f"{block['expected_profit_per_lot']:+,.2f}"
+    assert f"每張預估獲利（元）\n{expected_profit}" in text
     assert text.count("HGB，含前一晚美股") == 1  # 模型名稱只在副標寫一次
     for repeated in ("H1 主要預測來源", "H1 主要來源", "模型 ffffffffffff", "前一晚美股收盤已納入", "本報告目標",
                      "到期交易日", "見第", "模型訓練股票數", "本次推論股票數", "籌碼市場新聞", "基本面估值", "發布時間",
@@ -838,36 +1009,43 @@ def test_c0_pdf_keeps_every_warning_after_trimming(snapshot_root, tmp_path, monk
     pytest.importorskip("reportlab")
     write_fixture(snapshot_root, signal_date="2026-10-15", target_date="2026-10-16", us_status="missing", gate_us_up=False,
                   stale_routes=["finmind_margin"])
-    block = preopen.build_h1_block(STOCK_6488, "2026-10-15", base_target_date="2026-10-19")
+    block = preopen.build_h1_block(STOCK_6488, "2026-10-15", base_target_date="2026-10-16")
     data_time = {"analysis_asof": "2026-10-15", "asof_by_market": {"TPEX": "2026-10-15", "TWSE": "2026-10-16"},
                  "price_max_date": "2026-10-16", "is_stale": True, "latest_expected_session": "2026-10-16",
                  "stock_market": "TPEX", "stock_market_asof": "2026-10-15", "latest_market_asof": "2026-10-16",
                  "stock_market_asof_lags": True, "model": {"training_asof": "2026-09-30"}}
     payload = _c0_report_payload(preopen_h1=block, latest_data_date="2026-10-15", stock_last_price_date="2026-10-14",
+                                 target_session_date="2026-10-16",
                                  data_time=data_time, stock_data_notes=["本股近 253 日有 2 日價格缺漏"],
                                  comparison_metrics={"direction_accuracy": 0.52, "observed_count": 1100, "mae": 0.012},
                                  source_statuses={"official_calendar": "SUCCESS", "finmind_price_adj": "PARTIAL"})
     text = _pdf_text(monkeypatch, tmp_path / "warn.pdf", payload)
     for warning in ("資料不完整，可信度較低", "資料備註：本股近 253 日有 2 日價格缺漏",
                     "前一晚美股收盤缺漏（以缺值推論，準確度可能下降）", "t 日籌碼未更新：融資券最新到",
-                    "日期提醒", "到期交易日\n20261019", "【非最新資料】", "各市場：上櫃 20261015／上市 20261016",
+                    "訊號日至目標日\n20261015 收盤至 20261016 收盤", "【非最新資料】", "各市場：上櫃 20261015／上市 20261016",
                     "本股所屬上櫃市場資料日 20261015", "本股最後價格日：20261014", "調整後股價\n部分資料",
                     "比較樣本方向判斷率低於60%", "機率校準\n尚未校準"):
         assert warning in text, warning
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows 中文字型")
-@pytest.mark.parametrize("case", ["fallback", "forced_c0", "no_estimate"])
+@pytest.mark.parametrize("case", ["fallback", "expired", "target_mismatch", "forced_c0", "no_estimate"])
 def test_c0_pdf_fallback_and_no_estimate_keep_their_reasons(snapshot_root, tmp_path, monkeypatch, case):
     pytest.importorskip("reportlab")
-    # 訊號日晚於分析資料日才是真正不可用而回退（較舊但可用的快照改為沿用並註記）。
-    write_fixture(snapshot_root, signal_date="2026-10-17")
     if case == "fallback":
+        write_fixture(snapshot_root, signal_date="2026-10-17")
         payload = _c0_report_payload(preopen_h1=preopen.build_h1_block(STOCK_6488, "2026-10-16"))
         needles = ("【注意】開盤前版不可用（preopen_future_signal），本次 H1 改用 C0 基準。原因：開盤前版快照的訊號日晚於本次分析資料日。",
                    "本報告目標：", "到期交易日\n20261019", "模型效果及交易效益未驗證", "機率校準\n尚未校準",
                    "上漲機率\n53.00%", "預估報酬\n+0.10%")
         missing = ("開盤前版必要揭露", "C0 基準（備援）", "本次結果", "已產生估計")
+    elif case in ("expired", "target_mismatch"):
+        signal, target = ("2026-10-15", "2026-10-16") if case == "expired" else ("2026-10-16", "2026-10-20")
+        write_fixture(snapshot_root, signal_date=signal, target_date=target)
+        block = preopen.build_h1_block(STOCK_6488, "2026-10-16", base_target_date="2026-10-19")
+        payload = _c0_report_payload(preopen_h1=block)
+        needles = ("【注意】" + block["notice"], "到期交易日\n20261019", "上漲機率\n53.00%", "預估報酬\n+0.10%")
+        missing = ("開盤前版必要揭露", "主要顯示", "每張預估獲利", "上漲機率（開盤前版，校準後）")
     elif case == "forced_c0":
         payload = _c0_report_payload(preopen_h1=preopen.build_h1_block(STOCK_6488, "2026-10-16", source="c0"))
         needles = ("【注意】依設定不使用開盤前版（h1_source_forced_c0），本次 H1 改用 C0 基準。", "本報告目標：")
@@ -911,28 +1089,25 @@ def test_c0_pdf_no_estimate_lists_the_last_price_day_even_when_it_is_the_analysi
 
 def test_selected_h1_summary_lists_identity_and_dates_once(formal_payload, snapshot_root, monkeypatch):
     monkeypatch.setattr(report, "_converter", lambda: lambda text: text)
-    for base_target, consistent in (("2026-10-19", True), ("2026-10-20", False)):
-        write_fixture(snapshot_root, signal_date="2026-10-16", target_date="2026-10-19")
-        item = copy.deepcopy(formal_payload)
-        item["target_session_date"] = base_target
-        item["preopen_h1"] = preopen.build_h1_block(STOCK_2330, "2026-10-16", base_label=preopen.SELECTED_BASE_LABEL,
-                                                    base_target_date=base_target)
-        summary = report.build_report_sections(item)[0]
-        main, backup, disclosure = (dict(table["rows"]) for table in summary["tables"])
-        # 股票與市場移到主要表格；資料日與相同的目標日只在「訊號日至目標日」
-        assert main["股票"].startswith("2330 ") and main["市場與產業"].startswith("上市市場")
-        assert main["前一晚美股"] == "前一晚美股收漲（建議日）" and "模型說明" not in main and "資料註記" not in main
-        assert not {"股票", "市場與產業", "資料日"} & set(backup)
-        assert ("目標交易日收盤" in backup) is not consistent and ("日期提醒" in main) is not consistent
-        # 預測目標（同一個收盤對收盤定義）只在必要揭露寫一次
-        assert "預測目標" not in backup and disclosure["預測目標"].startswith("下一交易日收盤相對訊號日收盤的方向（收盤對收盤）")
-        # 未校準由備援表「機率校準」列呈現；提醒段落註明是備援對照表的機率（開盤前版是校準後）
-        assert backup["機率校準"] == "未校準" and "備援對照表的上漲機率不能直接視為實際命中率。" in summary["paragraphs"]
-        # 主要／備援的分工與模型名稱只寫在表名，不另寫段落
-        assert summary["tables"][0]["title"] == "H1 開盤前版預測（主要顯示）：HGB，含前一晚美股"
-        assert not any("H1 主要預測來源" in text for text in summary["paragraphs"])
-        visible = "\n".join(report._visible_strings([summary]))
-        assert visible.count("HGB，含前一晚美股") == 1 and "模型 ffffffffffff" not in visible
+    write_fixture(snapshot_root, signal_date="2026-10-16", target_date="2026-10-19")
+    item = copy.deepcopy(formal_payload)
+    preopen.attach_selected_h1(item, source="auto", root=snapshot_root)
+    summary = report.build_report_sections(item)[0]
+    main, backup, disclosure = (dict(table["rows"]) for table in summary["tables"])
+    # 股票與市場移到主要表格；資料日與相同的目標日只在「訊號日至目標日」
+    assert main["股票"].startswith("2330 ") and main["市場與產業"].startswith("上市市場")
+    assert main["前一晚美股"] == "前一晚美股收漲" and "模型說明" not in main and "資料註記" not in main
+    assert not {"股票", "市場與產業", "資料日", "目標交易日收盤"} & set(backup)
+    assert "日期提醒" not in main
+    # 預測目標（同一個收盤對收盤定義）只在必要揭露寫一次
+    assert "預測目標" not in backup and disclosure["預測目標"].startswith("下一交易日收盤相對訊號日收盤的方向（收盤對收盤）")
+    # 未校準由備援表「機率校準」列呈現；提醒段落註明是備援對照表的機率（開盤前版是校準後）
+    assert backup["機率校準"] == "未校準" and "備援對照表的上漲機率不能直接視為實際命中率。" in summary["paragraphs"]
+    # 主要／備援的分工與模型名稱只寫在表名，不另寫說明段落
+    assert summary["tables"][0]["title"] == "H1 開盤前版預測（主要顯示）：HGB，含前一晚美股"
+    assert not any("H1 主要預測來源" in text for text in summary["paragraphs"])
+    visible = "\n".join(report._visible_strings([summary]))
+    assert visible.count("HGB，含前一晚美股") == 1 and "模型 ffffffffffff" not in visible
 
 
 def test_selected_h1_reminder_names_the_backup_probability_for_an_unmapped_status(formal_payload, snapshot_root, monkeypatch):
@@ -948,45 +1123,82 @@ def test_selected_h1_reminder_names_the_backup_probability_for_an_unmapped_statu
     assert "備援對照表的機率尚未校準，不能直接視為實際命中率。" in summary["paragraphs"]
 
 
-@pytest.mark.parametrize("base_target", ["2026-10-19", None], ids=["calendar_differs", "calendar_unknown"])
-def test_selected_h1_older_snapshot_writes_the_original_target_once(formal_payload, snapshot_root, monkeypatch, base_target):
-    """沿用較舊快照：有日期提醒時原目標日只在該列寫一次（列值不重複列名）；沒有日期提醒時快照註記保留原目標日。"""
-    monkeypatch.setattr(report, "_converter", lambda: lambda text: text)
-    write_fixture(snapshot_root, signal_date="2026-10-15", target_date="2026-10-16")
+@pytest.mark.parametrize("signal,target,base_target,nested,reason", [
+    ("2026-10-15", "2026-10-16", "2026-10-19", False, "preopen_stale"),
+    ("2026-10-15", "2026-10-16", None, False, "preopen_stale"),
+    ("2026-10-16", "2026-10-19", "2026-10-20", True, "preopen_target_mismatch"),
+    ("2026-10-16", "2026-10-19", None, False, "preopen_base_target_missing"),
+], ids=["expired", "expired-without-calendar-target", "target-mismatch-with-nested-target", "fresh-without-calendar-target"])
+def test_selected_h1_date_fallback_displays_only_current_estimate(
+        formal_payload, snapshot_root, tmp_path, monkeypatch, signal, target, base_target, nested, reason):
+    _stub_rendering(monkeypatch)
+    write_fixture(snapshot_root, signal_date=signal, target_date=target)
     item = copy.deepcopy(formal_payload)
-    item["target_session_date"] = base_target
-    item["preopen_h1"] = block = preopen.build_h1_block(STOCK_2330, "2026-10-16", base_label=preopen.SELECTED_BASE_LABEL,
-                                                        base_target_date=base_target)
-    summary = report.build_report_sections(item)[0]
-    main = dict(summary["tables"][0]["rows"])
-    visible = "\n".join(report._visible_strings([summary]))
-    # 封存的原文不變，只在顯示時精簡；沿用較舊快照的警示一定保留一次
-    assert block["snapshot_note_zh"] == "沿用較舊快照：訊號日 20261015；本次分析資料日 20261016；保留原目標日 20261016"
-    assert visible.count("沿用較舊快照：訊號日 20261015；本次分析資料日 20261016") == 1
-    if base_target is None:
-        assert block["target_note_zh"] is None and "日期提醒" not in visible
-        assert main["資料註記"] == block["snapshot_note_zh"]
-        return
-    assert block["target_note_zh"].startswith("日期提醒：沿用開盤前版原目標日 20261016")
-    assert main["資料註記"] == "沿用較舊快照：訊號日 20261015；本次分析資料日 20261016"
-    assert main["日期提醒"] == "沿用開盤前版原目標日 20261016；本報告日曆目標日 20261019，預測日期與數值維持原值。"
-    assert "保留原目標日" not in visible and visible.count("原目標日 20261016") == 1 and visible.count("日期提醒") == 1
-    # describe 沒有快照註記時改列「資料沿用」，同樣不重複原目標日
-    block["describe"] = block["describe"].replace("｜" + block["snapshot_note_zh"], "")
-    main = dict(report.build_report_sections(item)[0]["tables"][0]["rows"])
-    assert main["資料沿用"] == "沿用較舊快照：訊號日 20261015；本次分析資料日 20261016" and "資料註記" not in main
+    if nested:
+        item.pop("target_session_date")
+        item["prediction"]["target_session_date"] = base_target
+    else:
+        item["target_session_date"] = base_target
+    original = copy.deepcopy(item["prediction"])
+    with preopen.selected_h1_overlay("auto"):
+        result = report.write_candidate_report(_sign(item), tmp_path / "reports")
+    block = item["preopen_h1"]
+    assert (block["status"], block["reason"], block["base_target_date"]) == ("fallback", reason, base_target)
+    assert item["prediction"] == original
+    assert result["validation"]["valid"] is True
+    sidecar = json.loads(Path(result["json_path"]).read_text(encoding="utf-8"))
+    assert sidecar["payload"]["preopen_h1"] == block
+    assert item["runtime_payload_sha256"] == _sign(dict(item))["runtime_payload_sha256"]
+    assert report.validate_candidate_report(item, Path(result["pdf_path"]))["valid"] is True
+    summary = sidecar["sections"][0]
+    assert len(summary["tables"]) == 1
+    table = summary["tables"][0]
+    assert table["title"] == f"本股預測（{preopen.SELECTED_BASE_LABEL}）"
+    main = dict(table["rows"])
+    assert main["上漲機率"] == report._number(original["prob_up"], True)
+    assert main["預估報酬"] == report._number(original["expected_return"], True)
+    assert f"原目標日 {target.replace('-', '')}" in summary["paragraphs"][0]
+    assert f"本次目標日 {preopen.cd.display_day(base_target, empty='未確認')}" in summary["paragraphs"][0]
+    assert "主要顯示" not in "\n".join(report._visible_strings([summary]))
 
 
-def test_selected_h1_date_mismatch_without_note_keeps_the_original_target(formal_payload, snapshot_root, monkeypatch):
-    """目標日不一致但區塊沒有日期提醒文字（舊區塊）時，快照註記保留原目標日，日期提醒列改用固定說明。"""
-    monkeypatch.setattr(report, "_converter", lambda: lambda text: text)
-    write_fixture(snapshot_root, signal_date="2026-10-15", target_date="2026-10-16")
+@pytest.mark.parametrize("target_state", ["absent", "null", "empty", "blank"])
+def test_selected_h1_missing_report_target_preserves_evidence_without_estimate(
+        formal_payload, snapshot_root, tmp_path, monkeypatch, target_state):
+    _stub_rendering(monkeypatch)
+    meta = write_fixture(snapshot_root, signal_date="2026-10-16", target_date="2026-10-19")
     item = copy.deepcopy(formal_payload)
-    item["target_session_date"] = "2026-10-19"
-    item["preopen_h1"] = block = preopen.build_h1_block(STOCK_2330, "2026-10-16", base_label=preopen.SELECTED_BASE_LABEL,
-                                                        base_target_date="2026-10-19")
-    assert block["target_date_consistent"] is False
-    block["target_note_zh"] = None
-    main = dict(report.build_report_sections(item)[0]["tables"][0]["rows"])
-    assert main["資料註記"] == block["snapshot_note_zh"] and "保留原目標日 20261016" in main["資料註記"]
-    assert main["日期提醒"] == "開盤前版目標日與本報告日曆推得的目標交易日不同，請以各自來源核對"
+    if target_state == "absent":
+        item.pop("target_session_date")
+    else:
+        item["target_session_date"] = {"null": None, "empty": "", "blank": "  "}[target_state]
+    item["prediction"].update(prob_up=None, expected_return=None, prediction_status="no_estimate",
+                              reason_zh="本股沒有可用的底層估值。")
+    before = copy.deepcopy(_sign(item))
+    required_output = tmp_path / "required"
+    with preopen.selected_h1_overlay("preopen"), pytest.raises(
+            preopen.PreopenRequiredError, match="preopen_required_unavailable:preopen_base_target_missing"):
+        report.write_candidate_report(item, required_output)
+    assert item == before and not required_output.exists()
+
+    with preopen.selected_h1_overlay("auto"):
+        result = report.write_candidate_report(item, tmp_path / "auto")
+    block = item["preopen_h1"]
+    assert (block["status"], block["display_source"], block["reason"], block["base_target_date"]) == (
+        "fallback", "c0", "preopen_base_target_missing", None)
+    assert block["observed_meta"]["snapshot_sha256"] == meta["snapshot_sha256"]
+    assert block["observed_row"]["signal_date"] == "2026-10-16"
+    assert block["observed_row"]["target_date"] == "2026-10-19"
+    assert 0 <= block["observed_row"]["p_up"] <= 1 and block["observed_row"]["exp_ret"] is not None
+    assert not {"p_up", "exp_ret"} & block.keys()
+    assert item["prediction"] == before["prediction"]
+    assert result["validation"]["valid"] is True
+    sidecar = json.loads(Path(result["json_path"]).read_text(encoding="utf-8"))
+    assert sidecar["payload"]["preopen_h1"] == block
+    summary = sidecar["sections"][0]
+    assert "原訊號日 20261016、原目標日 20261019；本次目標日 未確認" in summary["paragraphs"][0]
+    assert "本次正式報告缺少目標日" in summary["paragraphs"][0]
+    assert len(summary["tables"]) == 1
+    rows = dict(summary["tables"][0]["rows"])
+    assert rows["無法估計原因"] == "本股沒有可用的底層估值"
+    assert not {"上漲機率", "預估報酬", "上漲機率（校準後）", "預估收盤報酬（校準後）"} & rows.keys()

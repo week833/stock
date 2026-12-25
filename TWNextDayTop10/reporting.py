@@ -1,6 +1,6 @@
 """H1 次日報告（JSON/HTML/CSV/XLSX/manifest）。
 
-H1 顯示模型由 report_context["model_source"] 決定：preopen（開盤前版，依可交易母體 p_up→exp_ret 取 Top10）
+H1 顯示模型由 report_context["model_source"] 決定：preopen（開盤前版，依可交易母體機率、漲幅、獲利取 Top10）
 或 c0（現役 C0，含回退）；C0 契約綁定在兩種模式都保留並驗證。共同前瞻狀態由共用模組負責。
 """
 import csv
@@ -21,19 +21,35 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 from date_contract import DATE_ENCODING, date8, iso_day, report_dates
+from paths import runtime_paths
+from preopen_source import (C0_PROFIT_MISSING_NOTE, REPORT_PROFIT_NOTE, REPORT_RANKING_POLICY,
+                            REPORT_VIEW_POLICIES, RETURN_RANKING_POLICY)
+import range_source
 
 
 COLUMNS = [
     ("display_order", "展示序號"), ("stock_id", "股票代碼"),
     ("name", "股票名稱"), ("market", "市場"),
-    ("probability", "下一交易日收漲機率"), ("expected_return", "下一交易日調整後收盤報酬"),
+    ("probability", "上漲機率"), ("expected_return", "預估漲幅%"),
 ]
+PROFIT_COLUMN = ("expected_profit_per_lot", "每張預估獲利（元）")
+PRICE_COLUMNS = [
+    ("data_date_close_price", "資料日收盤價（元）"), ("expected_close_price", "預估收盤價（元）"),
+    ("expected_high_price", "預估最高價（元）"), ("expected_low_price", "預估最低價（元）"),
+]
+PRICE_KEYS = {key for key, _ in PRICE_COLUMNS}
+PRICE_DISPLAY_NOTE = ("資料日是模型採用收盤價的日期；表中為未還原收盤價，非即時報價。預估漲幅以調整後收盤計算，"
+                      "預估收盤價為依漲幅換算的參考值；除權息日可能與實際報價基準不同。"
+                      "現行模型未提供盤中最高價或最低價預測。")
+# 有區間模型估計時（見 range_source.py），最後一句改為區間估計的讀法；沒有估計時維持原說明。
+PRICE_RANGE_NOTE = PRICE_DISPLAY_NOTE.replace("現行模型未提供盤中最高價或最低價預測。", range_source.PRICE_NOTE)
 NO_STOCK_RANKING_STATUSES = {
     "all_tied_baseline", "market_no_stock_signal",
     "market_baseline_no_stock_discrimination", "all_tied_predictions",
 }
 PREOPEN_RANKING_STATUS = "preopen_model_ranking"
 PREOPEN_RANKING_POLICY = "preopen_tradable_top10_p_up_then_exp_ret"
+PROFIT_RANKING_COLUMNS = ["probability", "expected_return", "expected_profit_per_lot"]
 PREOPEN_COLUMNS = [("tradable", "可交易"), ("rank_tradable", "可交易名次")]
 DATA_COLUMNS = [("model_source_text", "模型來源"), ("data_date_text", "資料日"),
                 ("target_date_text", "本股目標日"), ("data_reminder", "資料提醒")]
@@ -149,7 +165,7 @@ DISPLAY_TEXT = {
     "model_activation_epoch": "模型啟用批次", "data_time": "資料時間",
     "daily_requirements_binding": "資料需求識別", "actual_model_inputs": "實際模型輸入",
     "forward_binding": "共同前瞻紀錄", "active_model_binding": "現役模型識別",
-    "preopen_model_ranking": "開盤前版可交易 Top10（依收漲機率→預估報酬排序）",
+    "preopen_model_ranking": "開盤前版可交易 Top10",
     "preopen_hgb_classifier_calibrated": "開盤前版直方圖梯度提升方向模型（校準後）",
     "preopen_hgb_regressor_calibrated": "開盤前版直方圖梯度提升報酬模型（校準後）",
     "preopen_predicted": "開盤前版已預測",
@@ -309,7 +325,7 @@ def excel_runtime(project):
     return node, builder
 
 
-def flat_report_path(project, target_session, *, analysis_asof=None, profile="C0"):
+def flat_report_path(project, target_session, *, analysis_asof=None, profile="C0", namespace_root=None):
     if profile != "C0":
         raise ValueError("報告僅支援現役 C0")
     target = date8(target_session) if target_session else None
@@ -320,7 +336,7 @@ def flat_report_path(project, target_session, *, analysis_asof=None, profile="C0
         if not root.is_absolute():
             raise ValueError("TOP10_VISIBLE_REPORT_ROOT 必須為絕對路徑")
         return root / filename
-    return Path(project) / "data" / "reports" / filename
+    return runtime_paths(project, namespace_root).visible_reports / filename
 
 
 def _copy_visible_report(source, destination, run_id):
@@ -371,14 +387,82 @@ def _text(value):
     return str(value) if str(value).strip() not in ("", "None", "null", "[]") else "未提供"
 
 
+def _positive_price(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def with_report_prices(payload):
+    """Project displayed prices without changing the original rows, order or model values."""
+    result = dict(payload, price_display_note=PRICE_DISPLAY_NOTE)
+    if isinstance(result.get("profit_note"), str):
+        result["profit_note"] = result["profit_note"].replace("訊號日未還原收盤價", "資料日未還原收盤價")
+
+    band = []  # the range head's price formula; loaded once, and only when a row carries an estimate
+
+    def project(row):
+        close, expected, high, low = None, None, None, None
+        date_text = row.get("data_date_text")
+        if isinstance(date_text, str):
+            date_text = date_text.replace("（快照訊號日）", "（模型資料日）")
+        if row.get("model_source") == "preopen":
+            # The preopen price belongs to this row's signal date, never the C0/global as-of date.
+            price_day = _day(row.get("snapshot_signal_date") or row.get("date"))
+            if price_day != "未提供":
+                close = _positive_price(row.get("signal_close"))
+            if close is not None:
+                if not str(date_text or "").startswith(price_day):
+                    date_text = price_day + "（模型資料日）"
+                try:
+                    expected = _positive_price(close * (1 + float(row.get("expected_return"))))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            # 最高、最低價只由本列自己的區間估計（range_up／range_down）換算；列上原有的價格欄位一律不採用。
+            if expected is not None and row.get("range_up") is not None and row.get("range_down") is not None:
+                if not band:
+                    band.append(range_source.band_function())
+                if band[0] is not None:
+                    try:
+                        pair = band[0](close, row.get("expected_return"), row.get("range_up"), row.get("range_down"))
+                        high, low = _positive_price(pair[0]), _positive_price(pair[1])
+                    except Exception:  # an optional estimate never blocks the report
+                        high, low = None, None
+                    if high is None or low is None:
+                        high, low = None, None
+                    else:
+                        high, low = max(high, expected), min(low, expected)
+        return dict(row, data_date_text=date_text, data_date_close_price=close, expected_close_price=expected,
+                    expected_high_price=high, expected_low_price=low)
+
+    for key in ("predictions", "top10"):
+        result[key] = [project(row) for row in payload[key]]
+    if any(row["expected_high_price"] is not None for row in result["predictions"]):
+        result["price_display_note"] = PRICE_RANGE_NOTE
+    return result
+
+
 def _display(row, key):
     value = row.get(key)
+    if key in PRICE_KEYS:
+        price = _positive_price(value)
+        return f"{price:,.2f}" if price is not None else "未提供"
     if key == "market":
         return MARKET_TEXT.get(str(value).upper(), "未確認市場")
     if key in {"probability", "expected_return"}:
         try:
             number = float(value)
             return f"{number * 100:.2f}%" if math.isfinite(number) else "未提供"
+        except (ValueError, TypeError):
+            return "未提供"
+    if key == "expected_profit_per_lot":
+        try:
+            number = float(value)
+            return (f"{number:+,.2f}" if number else "0.00") if math.isfinite(number) else "未提供"
         except (ValueError, TypeError):
             return "未提供"
     if key == "tradable":
@@ -393,7 +477,10 @@ def _display(row, key):
 
 
 def _columns(payload):
-    return COLUMNS + (PREOPEN_COLUMNS if payload.get("model_source") == "preopen" else []) + DATA_COLUMNS
+    columns = COLUMNS + ([PROFIT_COLUMN] if payload.get("profit_note") else [])
+    if payload.get("price_display_note"):
+        columns += PRICE_COLUMNS
+    return columns + (PREOPEN_COLUMNS if payload.get("model_source") == "preopen" else []) + DATA_COLUMNS
 
 
 def _top10_columns(payload):
@@ -407,7 +494,8 @@ def _top10_columns(payload):
                and (item[0] == "model_source_text" or payload.get("model_source") == "preopen")]
     parts = [("" if key == "data_reminder" else label + " ") + _display(rows[0], key)
              for key, label in uniform if key != "model_source_text"]
-    return [item for item in COLUMNS + DATA_COLUMNS if item not in uniform], ("各檔共同：" + "；".join(parts) + "。" if parts else "")
+    columns = [item for item in _columns(payload) if item not in PREOPEN_COLUMNS and item not in uniform]
+    return columns, ("各檔共同：" + "；".join(parts) + "。" if parts else "")
 
 
 def _row_data_display(row, context):
@@ -421,7 +509,7 @@ def _row_data_display(row, context):
     reminder = []
     if source == "preopen" and not feature:
         signal = row.get("snapshot_signal_date") or row.get("date")
-        data_text = _day(signal) + "（快照訊號日）" if signal else "未提供"
+        data_text = _day(signal) + "（模型資料日）" if signal else "未提供"
         reminder.append("快照未提供逐股行情日期")
     else:
         data_text = _day(feature) if feature else "未提供"
@@ -486,10 +574,15 @@ def _current_context(context, meta, model):
     context["report_fields_missing"] = missing
     # Shared validation owns source/model/ref verification. Rendering preserves
     # the actual bindings, rather than inventing or recomputing adoption hashes.
+    trading_effect = "交易效益未驗"
+    if preopen:
+        trading_effect = _preopen_trading_effect(context)
+        if info.get("ranking_policy") not in REPORT_VIEW_POLICIES:
+            trading_effect += "；交易效益未證"
     context.update(horizon=1, horizon_unit="market_trading_session", formal_qualified=False,
                    calibration_status=context.get("calibration_status", "未校準"),
                    effect_status="保留期驗證見必要揭露；正式前瞻效果未定" if preopen else "效果未定",
-                   trading_effect_status=(_preopen_trading_effect(context) + "；交易效益未證") if preopen else "交易效益未驗")
+                   trading_effect_status=trading_effect)
     return context
 
 
@@ -593,18 +686,22 @@ def prepare_payload(predictions, coverage, meta, model, now, report_context=None
     no_signal = not preopen and (context.get("ranking_status") in NO_STOCK_RANKING_STATUSES
                                  or context.get("no_stock_specific_model_signal") is True)
     if preopen:
-        rows, top10 = _preopen_rows(predictions)
+        policy = (context.get("preopen_meta") or {}).get("ranking_policy")
+        policy = policy if policy in REPORT_VIEW_POLICIES else PREOPEN_RANKING_POLICY
+        rows, top10 = _preopen_rows(predictions, ranking_policy=policy)
     else:
-        order = ["market", "stock_id"] if no_signal else ["probability", "expected_return", "market", "stock_id"]
-        ascending = [True, True] if no_signal else [False, False, True, True]
-        displayed = predictions.sort_values(order, ascending=ascending, kind="mergesort")
+        policy = "stable_market_code_display_only_no_stock_ranking_signal" if no_signal else REPORT_RANKING_POLICY
+        # C0's signal_close is adjusted. Only an unadjusted signal close may supply the monetary estimate.
+        displayed = _sort_report_predictions(predictions.assign(expected_profit_per_lot=None),
+                                             [] if no_signal else PROFIT_RANKING_COLUMNS)
         rows = clean(displayed.to_dict("records"))
         for index, row in enumerate(rows, 1):
             row["display_order"] = index
         top10 = rows[:10]
     if no_signal and not context.get("ranking_note"):
         context["ranking_note"] = "無個股排序訊號；市場及代碼只用於穩定展示"
-    for row in rows:
+    # 報表排序政策的 top10 是另一份複本（展示序號重編），也要套用同一組日期顯示欄位；與 rows 共用物件時重算結果相同。
+    for row in [*rows, *top10]:
         row.update(_row_data_display(row, context))
     payload = clean({"schema": "tw_nextday_top10_report_payload_v1", "date_encoding": DATE_ENCODING,
         "engine_id": context.get("engine_id", "tw_nextday_top10"), "run_id": context.get("run_id"),
@@ -613,11 +710,13 @@ def prepare_payload(predictions, coverage, meta, model, now, report_context=None
         "research_only": True, "forward_state": {"status": "research_effect_unknown",
             "binding": context.get("forward_binding", {}), "effect_status": "unknown",
             "trading_effect_status": "unverified"},
-        "ranking_policy": PREOPEN_RANKING_POLICY if preopen
-            else "stable_market_code_display_only_no_stock_ranking_signal" if no_signal
-            else "probability_return_display_order_effect_unknown",
+        "ranking_policy": policy,
         "return_unit": "decimal_adjusted_close_to_close_return",
         **{key: context.get(key) for key in MODEL_SOURCE_FIELDS}})
+    if not preopen or policy == REPORT_RANKING_POLICY:
+        payload.update(profit_basis="signal_close_times_expected_return", profit_shares=1000,
+                       profit_costs_included=False, profit_note=REPORT_PROFIT_NOTE +
+                       (C0_PROFIT_MISSING_NOTE if any(row.get("model_source", "c0") == "c0" for row in rows) else ""))
     data_time = payload["meta"].get("data_time") or context.get("data_time")
     labels = payload["meta"].get("version_labels") or context.get("version_labels") or []
     missing = list(context.get("report_fields_missing") or [])
@@ -636,31 +735,56 @@ def prepare_payload(predictions, coverage, meta, model, now, report_context=None
     for key in ("data_time", "version_labels", "data_time_display", "preopen_meta"):
         result[key] = payload[key]
     _attach_report_comparisons(result, meta, context)
-    return result
+    return with_report_prices(result)
 
 
-def _preopen_rows(predictions):
-    """開盤前版：依 app 決定的 preopen_display_rank 排列；前段必為可交易 Top10（最多 10 檔）。"""
-    if not {"preopen_display_rank", "tradable"}.issubset(predictions.columns):
+def _sort_report_predictions(predictions, metrics):
+    def key(column):
+        if column.name == "market":
+            return column.astype(str).str.upper()
+        if column.name == "stock_id":
+            return column.astype(str)
+        values = pd.to_numeric(column, errors="coerce")
+        return values.where(values.abs().lt(float("inf")))
+
+    return predictions.sort_values([*metrics, "market", "stock_id"],
+                                   ascending=[False] * len(metrics) + [True, True], kind="mergesort", key=key)
+
+
+def _preopen_rows(predictions, *, ranking_policy=PREOPEN_RANKING_POLICY):
+    """核對報表名次，再依報表政策取最多十檔可交易股票。"""
+    required = {"preopen_display_rank", "tradable"}
+    if ranking_policy == REPORT_RANKING_POLICY:
+        required.add("expected_profit_per_lot")
+    if not required.issubset(predictions.columns):
         raise ValueError("current_report_preopen_columns_missing")
     ranks = pd.to_numeric(predictions["preopen_display_rank"], errors="coerce")
     if ranks.isna().any() or sorted(ranks.astype(int)) != list(range(1, len(predictions) + 1)):
         raise ValueError("current_report_preopen_display_rank_invalid")
     displayed = predictions.assign(_order=ranks.astype(int)).sort_values("_order", kind="mergesort").drop(columns="_order")
+    sources = displayed.get("model_source", pd.Series("preopen", index=displayed.index))
     tradable = [(value is True or isinstance(value, (int, float)) and value == 1)
-                and source != "c0" for value, source in zip(clean(displayed["tradable"].tolist()),
-                    displayed.get("model_source", pd.Series("preopen", index=displayed.index)).tolist())]
+                and source != "c0" for value, source in zip(clean(displayed["tradable"].tolist()), sources)]
     expected = min(10, sum(tradable))
-    if tradable[:expected] != [True] * expected:
-        raise ValueError("current_report_preopen_top10_not_tradable_first")
-    leading = displayed.iloc[:expected]
-    keys = list(zip(-leading["probability"].astype(float), -leading["expected_return"].astype(float),
-                    leading["market"].astype(str).str.upper(), leading["stock_id"].astype(str)))
-    if keys != sorted(keys):
+    derived_ranks = ranking_policy in REPORT_VIEW_POLICIES
+    metrics = ["probability", "expected_return"]
+    if derived_ranks:
+        ranked = displayed.loc[sources != "c0"]
+        metrics = PROFIT_RANKING_COLUMNS if ranking_policy == REPORT_RANKING_POLICY else metrics[::-1]
+    else:
+        if tradable[:expected] != [True] * expected:
+            raise ValueError("current_report_preopen_top10_not_tradable_first")
+        ranked = displayed.iloc[:expected]
+    if _sort_report_predictions(ranked, metrics)["preopen_display_rank"].tolist() != ranked["preopen_display_rank"].tolist():
         raise ValueError("current_report_preopen_top10_order_invalid")
     rows = clean(displayed.to_dict("records"))
     for index, row in enumerate(rows, 1):
         row["display_order"] = index
+    if derived_ranks:
+        top = [row for row, eligible in zip(rows, tradable) if eligible][:expected]
+        if [row.get("rank_tradable") for row in top] != list(range(1, expected + 1)):
+            raise ValueError("current_report_preopen_top10_rank_invalid")
+        return rows, [dict(row, display_order=index) for index, row in enumerate(top, 1)]
     return rows, rows[:expected]
 
 
@@ -793,7 +917,7 @@ def _describe_text(value, payload):
     """
     text = re.sub(r"｜模型 [0-9A-Fa-f]*(?=；|｜|$)", "", _text(value))
     if (payload.get("preopen_gate") or {}).get("label"):
-        text = re.sub(r"｜美股(?:收漲（建議日）|未收漲（非建議日）|漲跌未知)(?=；|｜|$)", "", text, count=1)
+        text = re.sub(r"｜美股(?:收漲(?:（建議日）)?|未收漲(?:（非建議日）)?|漲跌未知)(?=；|｜|$)", "", text, count=1)
     context = payload.get("report_context") or {}
     signals, targets = {_day(context.get("base_session"))}, {_day(context.get("target_session"))}
     reminder = re.search(re.escape(PREOPEN_DATE_REMINDER) + r"(\d{8})", text)
@@ -921,11 +1045,21 @@ def _write_html(path, payload):
     top_columns, top_common = _top10_columns(payload)
 
     def table(rows, columns=_columns(payload)):
+        numeric = PRICE_KEYS | {"display_order", "probability", "expected_return", "expected_profit_per_lot", "rank_tradable"}
         head = "".join("<th>" + html.escape(label) + "</th>" for _, label in columns)
-        body = "".join("<tr>" + "".join("<td>" + html.escape(_display(row, key)) + "</td>" for key, _ in columns) + "</tr>" for row in rows)
-        return "<table><thead><tr>" + head + "</tr></thead><tbody>" + body + "</tbody></table>"
+        body = "".join("<tr>" + "".join(
+            ('<td class="stock-number">' if key in numeric else "<td>") + html.escape(_display(row, key)) + "</td>"
+            for key, _ in columns) + "</tr>" for row in rows)
+        return ('<div class="stock-table-wrap"><table class="stock-table"><thead><tr>' + head
+                + "</tr></thead><tbody>" + body + "</tbody></table></div>")
     preopen = payload.get("model_source") == "preopen"
     gate = payload.get("preopen_gate") or {}
+    ranking_policy = payload.get("ranking_policy")
+    ranking_text = {
+        REPORT_RANKING_POLICY: "上漲機率→預估漲幅%→每張預估獲利",
+        RETURN_RANKING_POLICY: "預估漲幅%",
+    }.get(ranking_policy, "收漲機率→預估報酬")
+    pool_text = (f"依{ranking_text}" if ranking_policy in REPORT_VIEW_POLICIES else "開盤前版依原排序")
     gate_css = {"recommended_day": "gate gate-up", "not_recommended_day": "gate gate-down"}.get(gate.get("code"), "gate gate-unknown")
     context = payload["report_context"]
     target = context.get("target_session")
@@ -954,20 +1088,26 @@ def _write_html(path, payload):
     display = _display_time(payload)
     parts = ['<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><title>台股下一交易日收盤研究報告</title>',
         "<style>body{font-family:'Microsoft JhengHei','Noto Sans TC',sans-serif;margin:24px;color:#17202a;line-height:1.6}main{max-width:1280px;margin:auto}table{border-collapse:collapse;width:100%;margin:12px 0}td,th{border:1px solid #bbb;padding:8px;text-align:right;overflow-wrap:anywhere}th{background:#edf2f7}td:nth-child(-n+4){text-align:left}pre{white-space:pre-wrap;overflow-wrap:anywhere}details{margin:16px 0}"
-        ".datatime td,.datatime th{text-align:left}.datatime{width:auto;margin:8px 0}.stale{color:#fff;background:#c00;padding:2px 8px;border-radius:4px;font-weight:bold}"
+        ".stock-table-wrap{overflow-x:auto}.stock-table{width:auto}.stock-table th,.stock-table td{padding:4px 6px}"
+        ".stock-table th{max-width:7em;white-space:normal;text-align:center}.stock-table td{max-width:17em}"
+        ".stock-table .stock-number{white-space:nowrap}.datatime td,.datatime th{text-align:left}.datatime{width:auto;margin:8px 0}.stale{color:#fff;background:#c00;padding:2px 8px;border-radius:4px;font-weight:bold}"
         ".model{margin:12px 0}.fallback{color:#fff;background:#c00;padding:8px 12px;border-radius:4px;font-weight:bold}"
         ".gate{padding:8px 12px;border-radius:4px;font-weight:bold}.gate-up{background:#e6f4ea;border-left:6px solid #1e7e34}"
         ".gate-down{background:#fdecea;border-left:6px solid #c00}.gate-unknown{background:#f1f1f1;border-left:6px solid #777}"
         ".disclosure{border:2px solid #b8860b;background:#fffbea;padding:4px 16px;margin:12px 0}.ident{color:#555;font-size:90%;overflow-wrap:anywhere}</style><body><main>",
         "<h1>台股下一交易日收盤方向與報酬研究</h1>",
-        "<p>H1 顯示模型：開盤前版（C0 保留為備援）；H1 指下一個市場交易日的收盤相對訊號日收盤的方向，不是開盤預測。</p>"
+        "<p>H1 顯示模型：開盤前版（C0 保留為備援）；H1 指下一個市場交易日的收盤相對資料日收盤的方向，不是開盤預測。</p>"
             if preopen else "<p>現役模型 C0；H1 指下一個市場交易日的收盤，不是開盤預測。</p>",
         # 排序（Top10）放最前、全部股票分析次之，模型來源、資料時間與摘要移到後面。
-        "<h2>開盤前版可交易 Top10（依收漲機率→預估報酬）</h2>" if preopen else "<h2>研究展示（最多十檔）</h2>",
+        f"<h2>開盤前版可交易 Top10（依{ranking_text}）</h2>" if preopen else "<h2>研究展示（最多十檔）</h2>",
         '<p class="' + gate_css + '">' + html.escape(_text(gate.get("label"))) + "</p>" if preopen else "<p>展示序號不表示交易優勢。</p>",
         "<p>" + html.escape(top_common) + "</p>" if top_common else "",
+        "<p>" + html.escape(payload["profit_note"]) + "</p>" if payload.get("profit_note") else "",
+        "<p>" + html.escape(payload["price_display_note"]) + "</p>" if payload.get("price_display_note") else "",
         table(payload["top10"], top_columns), _comparison_html(payload),
-        "<details><summary>" + ("全部股票（開盤前版依原排序；C0補充分析另列於後）" if preopen else "全部已分析股票") + "</summary>",
+        f"<details><summary>全部股票（{pool_text}；C0補充分析另列於後）</summary>" if preopen
+        else "<details><summary>全部已分析股票</summary>",
+        "<p>" + html.escape(payload["price_display_note"]) + "</p>" if payload.get("price_display_note") else "",
         table(payload["predictions"]), "</details>",
         _model_source_html(payload),
         _data_time_html(display),
@@ -1015,7 +1155,9 @@ def _write_csv(path, payload):
         "preopen_model_sha256": preopen_info.get("model_sha256"),
         "target_session": payload["report_context"].get("target_session"),
         "return_unit": payload["return_unit"],
-        "ranking_policy": payload["ranking_policy"]}, ensure_ascii=False)
+        "ranking_policy": payload["ranking_policy"],
+        **{key: payload[key] for key in ("profit_basis", "profit_shares", "profit_costs_included", "profit_note",
+                                           "price_display_note") if key in payload}}, ensure_ascii=False)
     with Path(path).open("x", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=headers)
         writer.writeheader()
@@ -1028,6 +1170,9 @@ def _write_csv(path, payload):
             for key, value in item.items():
                 if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
                     item[key] = "'" + value
+            if "expected_profit_per_lot" in labels:
+                # This formatter emits only a validated signed number or the missing-value label.
+                item[labels["expected_profit_per_lot"]] = _display(row, "expected_profit_per_lot")
             writer.writerow({"資料類型": "全部已分析股票", **item,
                              top_label: "是" if (str(row.get("market")), str(row.get("stock_id"))) in top10 else "否"})
         writer.writerow({"資料類型": "模型來源與必要揭露", "原始脈絡資料": json.dumps(
@@ -1039,7 +1184,7 @@ def report(project, predictions, coverage, meta, model, now, *,
            namespace_root=None, report_context=None, performance_state=None):
     project = Path(project)
     node, builder = excel_runtime(project)
-    root = Path(namespace_root) if namespace_root is not None else Path(r"D:\TWStockData\program_data\tw_nextday_top10")
+    report_root = runtime_paths(project, namespace_root).reports
     context = dict(report_context or {})
     target_raw = context.get("target_session")
     target = date8(target_raw) if target_raw else None
@@ -1052,7 +1197,7 @@ def report(project, predictions, coverage, meta, model, now, *,
         context.update(target_date=None, future_calendar_status="not_yet_verified",
             output_partition_date=partition, output_partition_role="analysis_asof_file_organization_only")
     payload = prepare_payload(predictions, coverage, meta, model, now, context, performance_state)
-    folder = root / "reports" / partition / run_id
+    folder = report_root / partition / run_id
     folder.mkdir(parents=True, exist_ok=False)
     payload_path, output = folder / "report.json", folder / "report.xlsx"
     html_path, csv_path = folder / "report.html", folder / "report.csv"
@@ -1084,8 +1229,9 @@ def report(project, predictions, coverage, meta, model, now, *,
     manifest_path = folder / "manifest.json"
     _write_new_json(manifest_path, manifest)
     manifest_hash = _hash_file(manifest_path)
-    latest_path = root / "reports" / "latest.json"
-    _copy_visible_report(output, flat_report_path(project, target, analysis_asof=meta.get("asof")), run_id)
+    latest_path = report_root / "latest.json"
+    visible_report = flat_report_path(project, target, analysis_asof=meta.get("asof"), namespace_root=namespace_root)
+    _copy_visible_report(output, visible_report, run_id)
     atomic_json(latest_path, {"schema": "tw_nextday_top10_latest_v1", "date_encoding": DATE_ENCODING, "run_id": run_id,
         "target_session": target, "report": str(output), "html": str(html_path), "csv": str(csv_path),
         "payload": str(payload_path), "manifest": str(manifest_path), "manifest_sha256": manifest_hash,

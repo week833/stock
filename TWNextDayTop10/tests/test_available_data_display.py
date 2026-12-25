@@ -161,7 +161,7 @@ def test_all_formats_share_actual_dates_and_isolated_report_stays_publishable(av
     assert json.loads((folder / "manifest.json").read_text(encoding="utf-8"))["status"] == "complete"
     assert payload["report_context"]["target_session"] is None
     assert "分析日：20261022" in html
-    assert "快照訊號日" in payload["top10"][0]["data_date_text"]
+    assert payload["top10"][0]["data_date_text"] == "20261022（模型資料日）"
     assert "快照未提供逐股行情日期" in payload["top10"][0]["data_reminder"]
     with ZipFile(output) as archive:
         assert not any(name.startswith("xl/tables/") for name in archive.namelist())

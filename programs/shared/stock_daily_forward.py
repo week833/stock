@@ -186,11 +186,22 @@ def _adoption_unverified_reason(ref, semantic):
     if not (isinstance(adoption.get("path"), str) and bool(adoption["path"]) and type(receipt_size) is int and receipt_size > 0):
         return "contract_adoption_ref_incomplete"
     receipt = Path(adoption["path"])
+    def identity(stat):
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
     try:
-        if not (receipt_size <= 1024 * 1024 and receipt.is_file() and receipt.stat().st_size == receipt_size and
-                _file_sha(receipt) == adoption["sha256"]):
+        if receipt_size > 1024 * 1024 or not receipt.is_file():
             return "contract_adoption_ref_bytes_mismatch"
-        receipt_data = json.loads(receipt.read_text(encoding="utf-8-sig"))
+        with receipt.open("rb") as stream:
+            before = os.fstat(stream.fileno())
+            if before.st_size != receipt_size:
+                return "contract_adoption_ref_bytes_mismatch"
+            raw = stream.read(receipt_size + 1)
+            after = os.fstat(stream.fileno())
+        if (identity(before) != identity(after) or identity(after) != identity(receipt.stat())
+                or len(raw) != receipt_size or hashlib.sha256(raw).hexdigest() != adoption["sha256"]):
+            return "contract_adoption_ref_bytes_mismatch"
+        receipt_data = json.loads(raw.decode("utf-8-sig"))
     except (OSError, ValueError):
         return "contract_adoption_ref_bytes_mismatch"
     proof = receipt_data.get("effective_C0_semantics", {}) if isinstance(receipt_data, Mapping) else {}

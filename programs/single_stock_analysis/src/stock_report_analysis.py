@@ -27,7 +27,13 @@ _FINANCIAL = {
 _NEWS = {"news_and_hot_topics_raw"}
 _INDUSTRY = {"finmind_industry_chain_flow", "official_sector_features", "official_sector_observations"}
 _IDENTITY = ("stock_id", "stock", "security_code", "公司代號", "證券代號", "SecuritiesCompanyCode")
-_TIME_FIELDS = ("available_at", "available_time", "available_at_utc", "source_publication_time", "published_at", "source_close_at")
+_TIME_FIELDS = (
+    "available_at", "available_time", "available_at_utc", "source_publication_time",
+    "published_at", "published_at_utc", "announcement_time", "source_close_at", "create_time",
+)
+_TECHNICAL_FEATURES = frozenset({
+    "return_5", "return_20", "return_60", "volatility_20", "volatility_60", "volume_ratio_20",
+})
 _NON_VALUES = {
     *_IDENTITY, "date", "Date", "year", "month", "revenue_year", "revenue_month",
     "month_revenue_year", "month_revenue_month", "period_start", "period_end",
@@ -109,6 +115,44 @@ def _timestamp(value):
     except ValueError:
         return None
     return parsed.astimezone(_TAIPEI) if parsed.tzinfo is not None else None
+
+
+def report_availability_cutoff(asof):
+    """Resolve the report's exact Taiwan cutoff, or end of day for a date-only report."""
+    day = _day(asof)
+    if day is None:
+        raise ValueError("report_context_asof_invalid")
+    stamp = _timestamp(asof)
+    if stamp is not None:
+        return stamp
+    if "T" in _text(asof) or " " in _text(asof):
+        raise ValueError("report_availability_cutoff_requires_timezone")
+    return datetime.combine(day, time.max, _TAIPEI)
+
+
+def report_publication_evidence(row, cutoff):
+    """Return (known later than cutoff, qualified timestamps); missing is not verified."""
+    future, known = False, []
+    for field in _TIME_FIELDS:
+        raw = _text(row.get(field))
+        if not raw:
+            continue
+        stamp = _timestamp(raw)
+        qualified = stamp is not None
+        if stamp is None and ("T" in raw or " " in raw):
+            try:
+                declared_utc = field.endswith("_utc")
+                stamp = datetime.fromisoformat(raw).replace(tzinfo=timezone.utc if declared_utc else _TAIPEI)
+                qualified = declared_utc
+            except (ValueError, OverflowError):
+                pass
+        if stamp is not None:
+            future |= stamp > cutoff
+            if qualified and field != "create_time":
+                known.append(stamp.astimezone(_TAIPEI))
+        elif (day := _day(raw)) is not None:
+            future |= day > cutoff.date()
+    return future, tuple(known)
 
 
 def _record_day(row):
@@ -416,11 +460,9 @@ def build_report_context(source_frames, source_manifest, *, stock, asof) -> dict
     """
     if not isinstance(asof, (str, int)) or isinstance(asof, bool):
         raise ValueError("report_context_asof_must_be_json_date_scalar")
-    asof_day = _day(asof)
-    if asof_day is None:
-        raise ValueError("report_context_asof_invalid")
+    cutoff = report_availability_cutoff(asof)
+    asof_day = cutoff.date()
     code = str(stock["stock_id"])
-    cutoff = _timestamp(asof) or datetime.combine(asof_day, time.max, _TAIPEI)
     manifests = source_manifest.values() if isinstance(source_manifest, Mapping) else source_manifest or []
     by_route = {str(item["route_id"]): item for item in manifests if isinstance(item, Mapping) and item.get("route_id")}
     routes = sorted(set(by_route) | set(source_frames), key=lambda route: (route != "official_sector_features", route))
@@ -469,9 +511,8 @@ def build_report_context(source_frames, source_manifest, *, stock, asof) -> dict
                     source["excluded_counts"]["unknown_date"] += 1
                     flags.add("unmapped_fields")
                     continue
-                timestamps = [_timestamp(row.get(key)) for key in _TIME_FIELDS]
-                known_times = [value for value in timestamps if value is not None]
-                if day > asof_day or any(value > cutoff for value in known_times):
+                late, known_times = report_publication_evidence(row, cutoff)
+                if day > asof_day or late:
                     source["excluded_counts"]["future"] += 1
                     continue
                 if unmapped_sector:
@@ -769,6 +810,7 @@ def _flow_insights(metrics, add):
                 add("data_notes", "", kind="unknown_unit")
             add("flows", f"{label}餘額{_fmt(value)}，較前次觀測{'增加' if delta > 0 else '減少' if delta < 0 else '不變'}{_fmt(abs(delta))}{unit}。")
     distribution = [metric for key, metric in metrics.items() if key.startswith("tdcc_")
+        and metric.get("holding_bucket", True)
         and metric.get("unit") == "%" and _number(metric.get("delta")) is not None]
     if distribution:
         chosen = sorted(distribution, key=lambda item: (-abs(float(item["delta"])), str(item["id"])))[:2]
@@ -923,7 +965,7 @@ def _summary_insights(metrics, features, feature_dates, asof, add):
         add("summary", f"截至{end:%Y-%m}，近三月營收同比{_pct(r3)}強於近十二月{_pct(r12)}；{basis}營業現金流由正轉負，呈成長與現金流背離。")
 
 
-def build_report_insights(payload) -> dict[str, list[str]]:
+def build_report_insights(payload, *, select_report_technical_features) -> dict[str, list[str]]:
     """Read frozen values and compact context; return six deduplicated text lists."""
     output = {key: [] for key in _KEYS}
     seen = set()
@@ -954,23 +996,27 @@ def build_report_insights(payload) -> dict[str, list[str]]:
         if end is not None and asof is not None and end > asof:
             continue
         metrics[str(item["id"])] = item
-    features, feature_dates = {}, {}
-    unknown_feature_units = []
-    for item in payload.get("feature_values") or []:
-        if not isinstance(item, Mapping) or not item.get("name"):
+    features, unknown_feature_units = {}, set()
+    for name, (value, raw_unit) in select_report_technical_features(payload).items():
+        if name not in _TECHNICAL_FEATURES:
             continue
-        name = str(item["name"])
-        if name in {"return_5", "return_20", "return_60", "volatility_20", "volatility_60", "volume_ratio_20"}:
-            expected_unit = "倍" if name == "volume_ratio_20" else "比例"
-            if item.get("unit") != expected_unit:
-                if _number(item.get("value")) is not None:
-                    unknown_feature_units.append(name)
-                continue
-        features[name] = item.get("value")
-        feature_dates[name] = _day(_first(item, ("asof", "date", "data_date", "signal_date")) or payload.get("asof"))
+        unit = _text(raw_unit)
+        value = _number(value)
+        if value is None:
+            continue
+        if name == "volume_ratio_20" and unit in {"times", "倍", "ratio", "fraction", "比例"}:
+            features[name] = value
+        elif name != "volume_ratio_20" and unit in {"ratio", "fraction", "比例"}:
+            features[name] = value
+        elif name != "volume_ratio_20" and unit in {"percent", "%", "百分比"}:
+            features[name] = value / 100
+        else:
+            unknown_feature_units.add(name)
+    feature_day = report_availability_cutoff(payload["asof"]).date() if features else None
+    feature_dates = dict.fromkeys(features, feature_day)
     if unknown_feature_units:
         add("data_notes", "", kind="feature_unit")
-    _summary_insights(metrics, features, feature_dates, payload.get("asof"), add)
+    _summary_insights(metrics, features, feature_dates, feature_day, add)
     _technical_insights(payload, features, add)
     _fundamental_insights(metrics, add)
     _flow_insights(metrics, add)

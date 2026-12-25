@@ -21,6 +21,7 @@ from data_reader import check_inputs, load_c0_inputs
 from daily_contract import MODEL_ROUTES, load_c0_model, runtime_report_bindings
 from paths import ENGINE_ID, runtime_paths
 import preopen_source
+import range_source
 from progress import progress_session, stage
 from reporting import excel_runtime, flat_report_path, report
 
@@ -115,7 +116,7 @@ def predict(project=None, namespace_root=None, no_open=False, *, c0_model=None, 
     baseline_selected = "baseline" in str(selected_direction) or "baseline" in str(selected_return)
     baseline_only = selected_direction == "fit_up_rate_baseline" and selected_return == "zero_return_baseline"
     ranking_status = "all_tied_baseline" if all_tied and baseline_selected else "market_baseline_no_stock_discrimination" if baseline_only else "all_tied_predictions" if all_tied else "model_values_displayed_effect_unknown"
-    ranking_note = "基準同值，無個股排序訊號" if ranking_status == "all_tied_baseline" else "市場基準率不同，無個股排序訊號" if baseline_only else "預測同值，無個股排序訊號" if all_tied else "依模型數值展示；排序效果與交易效益未驗"
+    ranking_note = "基準同值，無個股排序訊號" if ranking_status == "all_tied_baseline" else "市場基準率不同，無個股排序訊號" if baseline_only else "預測同值，無個股排序訊號" if all_tied else "依上漲機率、預估漲幅%、每張預估獲利依序由高到低展示；排序效果與交易效益未驗"
     # C0 自身的排序狀態保留為 c0_*（備援與追溯）；開盤前版啟用時，報告的排序欄位改為開盤前版。
     c0_ranking = dict(c0_ranking_status=ranking_status, c0_ranking_note=ranking_note,
         c0_selected_direction_kind=selected_direction, c0_selected_return_kind=selected_return,
@@ -127,7 +128,8 @@ def predict(project=None, namespace_root=None, no_open=False, *, c0_model=None, 
     if choice.active:
         report_predictions, report_coverage = preopen_source.build_view(
             choice.snapshot, predictions, universe, coverage, engine_id=ENGINE_ID)
-        ranking_status, ranking_note = preopen_source.PREOPEN_RANKING_STATUS, preopen_source.PREOPEN_RANKING_NOTE
+        ranking_status = preopen_source.PREOPEN_RANKING_STATUS
+        ranking_note = choice.snapshot.meta.get("ranking_rule", preopen_source.PREOPEN_RANKING_NOTE)
         display_direction, display_return = preopen_source.PREOPEN_DIRECTION_KIND, preopen_source.PREOPEN_RETURN_KIND
         direction_no_discrimination = report_predictions.probability.nunique() <= 1
         return_no_discrimination = report_predictions.expected_return.nunique() <= 1
@@ -219,11 +221,16 @@ def predict(project=None, namespace_root=None, no_open=False, *, c0_model=None, 
             h1_target_definition=preopen_source.PREOPEN_TARGET_DEFINITION)
     meta.update(current_bindings)
     context.update(current_bindings, qa_overrides=qa_overrides, qa_override=meta["qa_override"])
+    if choice.active:
+        # 選用：開盤前版各列的隔日最高、最低價估計（與 MIX 共用區間模型，讀同一份已發布行情）。
+        # 模組、模型或行情不可用時只留空兩欄，原因記在報告脈絡 range_head，報告照常產生。
+        report_predictions, context["range_head"] = range_source.attach(report_predictions, inputs.get("panel"))
     label = "開盤前版 H1 Top10" if choice.active else "C0 次日方向與報酬"
     with stage("產生" + label + "報告"):
-        path = report(project, report_predictions, report_coverage, meta, metadata, moment, namespace_root=paths.root,
+        path = report(project, report_predictions, report_coverage, meta, metadata, moment, namespace_root=namespace_root,
             report_context=context, performance_state={"status": "research_effect_unknown"})
-    visible_report = flat_report_path(project, context["target_session"], analysis_asof=meta["asof"], profile="C0")
+    visible_report = flat_report_path(project, context["target_session"], analysis_asof=meta["asof"],
+        profile="C0", namespace_root=namespace_root)
     if choice.active:
         print("開盤前版 H1 可交易 Top10 研究報告已產生（C0 前瞻紀錄照常保留為備援）：" + str(visible_report), flush=True)
     else:

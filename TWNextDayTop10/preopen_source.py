@@ -25,7 +25,11 @@ MODEL_SOURCES = ("auto", "preopen", "c0")
 MODEL_SOURCE_ENV = "TOP10_MODEL_SOURCE"
 PREOPEN_ROOT_ENV = "STOCK_DAILY_PREOPEN_ROOT"
 PREOPEN_RANKING_STATUS = "preopen_model_ranking"
-PREOPEN_RANKING_POLICY = "preopen_tradable_top10_p_up_then_exp_ret"
+RETURN_RANKING_POLICY = "expected_return_desc_v1"
+REPORT_RANKING_POLICY = "probability_return_profit_desc_v1"
+REPORT_VIEW_POLICIES = (RETURN_RANKING_POLICY, REPORT_RANKING_POLICY)
+REPORT_PROFIT_NOTE = "每張以 1,000 股計，按資料日未還原收盤價與預估漲幅估算，未扣手續費與稅。"
+C0_PROFIT_MISSING_NOTE = "C0 缺少資料日未還原收盤價，獲利未提供。"
 PREOPEN_RANKING_NOTE = "可交易母體依收漲機率→預估報酬排序取前十；命中率指收盤報價方向，不代表交易獲利"
 PREOPEN_DIRECTION_KIND = "preopen_hgb_classifier_calibrated"
 PREOPEN_RETURN_KIND = "preopen_hgb_regressor_calibrated"
@@ -175,13 +179,32 @@ def disclosure_entry(meta=None):
 def disclosure_record(meta=None):
     """報告的 model_disclosure：title／lines／source 同前，另帶 recipe、recipe_entry 與 trading_effect（報告端共用片語）。"""
     entry = disclosure_entry(meta)
-    return {"title": DISCLOSURE_TITLE, "lines": list(entry["lines"]), "source": entry["source"],
-            "recipe": entry["recipe"], "recipe_entry": entry["entry"], "trading_effect": entry["trading_effect"]}
+    lines = list(entry["lines"])
+    trading_effect = entry["trading_effect"]
+    policy = (meta or {}).get("ranking_policy")
+    if policy == REPORT_RANKING_POLICY:
+        scope = ("下列 Top10 歷史數字依上漲機率、預估漲幅排序，未以獲利破同分。"
+                 if entry["entry"] != RECIPE_UNKNOWN else "")
+        lines.insert(2, scope + "本報告加入獲利破同分後的 Top10 尚未另行回測。")
+        trading_effect = "開盤買進本報告 Top10 的交易效益尚未驗證"
+    elif policy == RETURN_RANKING_POLICY:
+        lines.insert(2, "下列 Top10 歷史數字適用於舊的上漲機率排序。本報告的預估漲幅%排名與交易效益尚未驗證。"
+                     if entry["entry"] != RECIPE_UNKNOWN else "本報告的預估漲幅%排名與交易效益尚未驗證。")
+        trading_effect = "開盤買進依預估漲幅%排序的 Top10，交易效益尚未驗證"
+    return {"title": DISCLOSURE_TITLE, "lines": lines, "source": entry["source"],
+            "recipe": entry["recipe"], "recipe_entry": entry["entry"], "trading_effect": trading_effect}
 
 
 def gate_record(gate_us_up, meta=None):
     """前一晚美股閘門；狀態碼不因配方改變，文字依快照配方（meta 省略時為 v1 原文）。"""
     value = gate_us_up if gate_us_up in (True, False) else None
+    if (meta or {}).get("ranking_policy") in REPORT_VIEW_POLICIES:
+        code, label = {
+            True: ("us_up", "前一晚美股收漲"),
+            False: ("us_not_up", "前一晚美股未收漲"),
+            None: ("unknown", "前一晚美股漲跌未知"),
+        }[value]
+        return {"gate_us_up": value, "code": code, "label": label, "recommended": None}
     code, label = disclosure_entry(meta)["gate"][value]
     return {"gate_us_up": value, "code": code, "label": label, "recommended": value is True}
 
@@ -299,7 +322,8 @@ class PreopenChoice:
         keep = ("run_id", "model_sha256", "snapshot_sha256", "model_id", "signal_date", "target_date",
                 "target_date_source", "snapshot", "snapshot_schema", "schema", "rows", "created_at",
                 "us_overnight", "gate_us_up", "central_head_sha256", "fixture", "recipe",
-                "calendar_note_zh", "ledger_note_zh", "snapshot_note_zh", "snapshot_freshness")
+                "calendar_note_zh", "ledger_note_zh", "snapshot_note_zh", "snapshot_freshness",
+                "ranking_policy", "ranking_rule", "profit_basis", "profit_shares", "profit_costs_included")
         result = {key: meta.get(key) for key in keep if key in meta}
         result.update(describe=self.describe_text, target_note_zh=self.target_note_zh,
                       analysis_asof=self.expected_signal_date, root=self.root, parquet_engine=self.engine,
@@ -354,6 +378,7 @@ def choose(requested, origin, expected_signal_date, *, root=None, reader_path=No
             _use_engine(reader, engine)
             snapshot = reader.load_latest(root=root, expected_signal_date=expected)
         validate_snapshot(reader, snapshot)
+        snapshot = reader.with_report_ranks(snapshot)
         if snapshot.frame.attrs.get("snapshot_read_format") == "csv":
             engine = None
     except reader.PreopenUnavailable as exc:
@@ -420,17 +445,19 @@ def confirm_target(choice, c0_target):
 def build_view(snapshot, c0_predictions, universe, c0_coverage, *, engine_id):
     """開盤前版的展示列與覆蓋表。
 
-    順序：可交易母體依 p_up→exp_ret（同分再依市場、代碼）前 10 名，其餘股票依同排序列在後面。
+    依快照的報表規則排列，現行依機率、漲幅、獲利排序，可交易 Top10 由報告端另取。
     每列保留 C0 數值作為追溯；快照外可用 C0 列另附於末尾，不參與開盤前 Top10。
     """
     meta, frame = snapshot.meta, snapshot.frame.copy()
     frame["stock_id"] = frame["stock_id"].astype(str)
     frame["market"] = frame["market"].astype(str).str.upper()
-    top = snapshot.top(TOP_N)
-    top_keys = list(zip(top["market"].astype(str).str.upper(), top["stock_id"].astype(str)))
-    frame_keys = pd.MultiIndex.from_frame(frame[["market", "stock_id"]])
-    rest = frame.loc[~frame_keys.isin(top_keys)].sort_values(_SORT_KEYS, ascending=_SORT_ASCENDING, kind="mergesort")
-    ordered = pd.concat([frame.set_index(["market", "stock_id"]).loc[top_keys].reset_index(), rest], ignore_index=True)
+    ordered = frame
+    if meta.get("ranking_policy") not in REPORT_VIEW_POLICIES:
+        top = snapshot.top(TOP_N)
+        top_keys = list(zip(top["market"].astype(str).str.upper(), top["stock_id"].astype(str)))
+        frame_keys = pd.MultiIndex.from_frame(frame[["market", "stock_id"]])
+        rest = frame.loc[~frame_keys.isin(top_keys)].sort_values(_SORT_KEYS, ascending=_SORT_ASCENDING, kind="mergesort")
+        ordered = pd.concat([frame.set_index(["market", "stock_id"]).loc[top_keys].reset_index(), rest], ignore_index=True)
     names, c0_markets = {}, {}
     for row in universe.itertuples():
         key = (str(row.market).upper(), str(row.stock_id))
@@ -458,10 +485,13 @@ def build_view(snapshot, c0_predictions, universe, c0_coverage, *, engine_id):
             "stock_last_price_date": row.get("stock_last_price_date"),
             "target_session_date": str(row.get("target_date") or meta["target_date"])[:10],
             "probability": float(row["p_up"]), "expected_return": float(row["exp_ret"]),
+            "expected_profit_per_lot": _float(row.get("expected_profit_per_lot")),
             "probability_raw": _float(row.get("p_up_raw")), "expected_return_raw": _float(row.get("exp_ret_raw")),
             "tradable": _tradable(row["tradable"]),
             "rank_tradable": int(rank_tradable) if _finite(rank_tradable) else None,
             "preopen_rank": int(row["rank"]) if _finite(row.get("rank")) else None,
+            "source_rank": int(row["source_rank"]) if _finite(row.get("source_rank")) else None,
+            "source_rank_tradable": int(row["source_rank_tradable"]) if _finite(row.get("source_rank_tradable")) else None,
             "preopen_display_rank": index,
             "signal_close": _float(row.get("signal_close")), "adj_close": _float(row.get("adj_close")),
             "amt20": _float(row.get("amt20")), "feature_coverage": _float(row.get("feature_coverage")),
@@ -487,6 +517,7 @@ def build_view(snapshot, c0_predictions, universe, c0_coverage, *, engine_id):
             "in_preopen_snapshot": False, "in_c0_universe": key in names, "c0_market": key[0],
             "tradable": None, "rank_tradable": None, "preopen_rank": None,
             "preopen_display_rank": len(records) + 1,
+            "expected_profit_per_lot": None,
             "c0_probability": probability, "c0_expected_return": expected_return,
             "c0_prediction_status": c0.get("prediction_status", "predicted")})
     predictions = pd.DataFrame.from_records(records)

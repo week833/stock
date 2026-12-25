@@ -8,14 +8,12 @@
 - 不以改文件來改變正式程式行為；文件與程式不一致時，以實際程式、測試與 receipt
   核對後記錄事實。
 
-## 開始工作前的治理資料
+## 依任務查閱治理資料
 
-依序讀取必要內容：
-
-1. `docs\HANDOFF.md`：目前狀態與阻塞。
-2. `docs\SOURCE_REGISTRY.md`：來源資格與權威路徑。
-3. `docs\decisions\README.md` 及對應 ADR：架構與流程決策。
-4. `D:\TWStockData\services\acceptance\latest.json`：正式驗收狀態。
+- 接手既有工作或調查阻塞時，查 `docs\HANDOFF.md` 的對應紀錄，並核對當前證據。
+- 選擇或變更來源時，查 `docs\SOURCE_REGISTRY.md` 的來源資格與權威路徑。
+- 變更架構或流程時，查 `docs\decisions\README.md` 與相關 ADR。
+- 判定整體正式驗收或可發布性時，查 `D:\TWStockData\services\acceptance\latest.json`。
 
 以上資料只提供治理與證據索引；中央 receipt、正式報告 manifest、模型校正歷史及
 既有領域紀錄仍是各自的權威來源。Acceptance 缺失、`fail` 或 `blocked` 時不得宣稱
@@ -72,14 +70,15 @@
   工作流由 `D:\TWStockData\services\workflow_scheduler` 管理。
 - 舊 `programs\shared\UPDATE_GLOBAL_MARKETS.cmd` 已移出現行路徑，不得重新加入選單、
   manifest 或排程。
-- `D:\stock\logs\daily_analysis_scheduler` 已由 2026-08-30 live observation 確認該
-  目錄不存在；清理前歷史摘要為 40 檔、552,595 bytes（32 log／8 json），過去刪除嘗試
-  曾在 CreateProcess 前被執行政策拒絕。這些摘要不代表目前內容或待辦，也不是排程入口。
-- `D:\stock\_DELETE_OLD_CONTENT_20260830` 只是歷史隔離區名稱；2026-08-30 live
-  observation 已確認該路徑不存在，不可作為入口或恢復來源。
-- 2026-08-30 live observation：User PATH 中舊的
-  `D:\stock\programs\full_market_analysis` segment 已移除 1 筆（35→34），target count
-  為 0；Machine PATH 未變更，其餘 segment 順序與文字保留。
+- 舊日誌 `D:\stock\logs\daily_analysis_scheduler` 與舊隔離區
+  `D:\stock\_DELETE_OLD_CONTENT_20260830` 僅供追溯，不得用作排程、執行、資料或復原入口。
+  兩者的歷史查核與 PATH 變更見 `docs\HANDOFF.md` 的 2026-08-30 清理紀錄。
+  清理前日誌共 40 檔、552,595 bytes（32 log／8 json），屬當時紀錄。
+
+## 股票分析共同規範
+
+- 本專案股票分析遵循全域「股票分析共同規範」：事前整合需求並固定來源版本，只在本次工作內重用相容且已驗證的不可變資料，不增加磁碟占用。
+- 各分析仍依自身時點及範圍使用資料，保留中央 receipt、單股正式報告 manifest 與交付所要求的獨立核驗，以及必要的模型重算。
 
 ## 工作方式與驗證
 

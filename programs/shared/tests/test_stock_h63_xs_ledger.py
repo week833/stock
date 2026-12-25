@@ -409,6 +409,26 @@ def test_settle_freeze_and_review_are_derived_only(tmp_path):
     assert "資料不足" in (tmp_path / "state" / "review_zh.txt").read_text(encoding="utf-8")
 
 
+def test_formal_chinese_review_updates_the_legacy_hard_link(monkeypatch, tmp_path):
+    root = tmp_path / "data"
+    state = root / "state"
+    state.mkdir(parents=True)
+    published = tmp_path / "report" / "模型研究" / "H63" / "review_zh.txt"
+    published.parent.mkdir(parents=True)
+    published.write_text("previous review", encoding="utf-8")
+    legacy = state / "review_zh.txt"
+    os.link(published, legacy)
+    monkeypatch.setattr(ledger, "FORMAL_DATA_ROOT", root)
+    monkeypatch.setattr(ledger, "FORMAL_REVIEW_PATH", published)
+
+    summary = ledger.review(root)
+
+    assert published.read_text(encoding="utf-8") == ledger.review_text(summary)
+    assert published.samefile(legacy)
+    assert legacy.read_bytes() == published.read_bytes()
+    assert all((state / name).is_file() for name in ("summary.json", "forward_daily.csv", "forward_blocks.csv"))
+
+
 def test_review_scores_only_what_was_frozen(tmp_path):
     # 凍結後才成熟的列（停牌）、價格修訂後的 r63、已到期但離開 head 的股票，都不得改變已凍結區塊的計分
     sids = ["S%02d" % i for i in range(40)]

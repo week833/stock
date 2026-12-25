@@ -80,6 +80,10 @@ def _assert_disclosure(caption):
 V1_DISCLOSURE_LINE = ("揭露：預測下一交易日收盤相對訊號日收盤的方向；保留期（2026-01～2026-10）方向準確率59.0%（一律猜跌55.9%）、"
                       "AUC 0.608；美股收漲日可交易Top10命中63.5%，全部日子55.6%；隔日開盤買進Top10平均約-0.04%／日（為負），"
                       "命中率不代表交易獲利。")
+V1_RETURN_RANK_DISCLOSURE_LINE = V1_DISCLOSURE_LINE.replace("美股收漲日可交易Top10",
+    "舊的上漲機率排序：美股收漲日可交易Top10") + "預估漲幅%榜未另回測。"
+V1_REPORT_RANK_DISCLOSURE_LINE = V1_DISCLOSURE_LINE.replace("美股收漲日可交易Top10",
+    "舊的機率→漲幅排序（未比獲利）：美股收漲日可交易Top10") + "本榜未另回測。"
 V2_RECIPE = {"name": "h1pre_v2_ens", "frozen_sha256": "84343f31a101ac30c04a2ec997d89f4517ccc2623a3843918a93ca0671409882"}
 V1_RECIPE = {"name": "h1pre_final_nogc_xs", "frozen_sha256": "e53c2416b63d8273162c3618564813cd13145052e5ac30f5c3c375fb48c3b28f"}
 V2_NEEDLES = ("揭露：預測下一交易日收盤相對訊號日收盤的方向", "保留期（20260102～20261019，191個交易日）方向準確率60.0%",
@@ -121,21 +125,40 @@ def test_c0_h1_caption_shows_preopen_as_primary_and_c0_as_backup(snapshot_root):
     assert lines[0] == "2330 台積電｜H1 收盤估計（開盤前版）"
     # 資料日與訊號日相同：資料時間併入訊號日那一行（緊接在訊號日之後）
     assert lines[1].startswith("訊號收盤日：20261016（發布 20261016 16:00，讀取 ") and lines[1].endswith("）；到期日：20261019")
-    assert f"開盤前版：上漲機率 {100 * block['p_up']:.2f}%；預估收盤報酬 {100 * block['exp_ret']:+.2f}%" in caption
-    assert f"名次：全市場 {block['rank']}/{block['universe_rows']}；可交易 {block['rank_tradable']}/{block['tradable_rows']}" in caption
+    values = (f"開盤前版：上漲機率 {100 * block['p_up']:.2f}%；預估收盤報酬 {100 * block['exp_ret']:+.2f}%"
+              f"；每張預估獲利（元）{block['expected_profit_per_lot']:+,.2f}")
+    assert values in lines
+    assert f"名次（機率→漲幅→獲利）：全市場 {block['rank']}/{block['universe_rows']}；可交易 {block['rank_tradable']}/{block['tradable_rows']}" in caption
     # 美股收盤已納入是常態，不另寫；開盤前版為主時預測目標只在揭露中寫一次
-    assert "前一晚美股收漲（建議日）" in lines and "前一晚美股收盤已納入" not in caption
+    assert "前一晚美股收漲" in lines and "前一晚美股收盤已納入" not in caption
     assert "目標：" not in caption
     assert "【測試用假快照" in caption
     _assert_disclosure(caption)
+    assert "舊的機率→漲幅排序（未比獲利）：美股收漲日可交易Top10" in caption
+    assert "本榜未另回測" in caption and "建議日" not in caption
+    assert "1,000 股" in caption and "未扣手續費與稅" in caption
     assert "C0 基準（備援）：上漲機率 50.00%；預估報酬 +0.00%" in caption
     assert "C0 基準比較方向率低於60%" in caption
     assert caption.endswith(bot.REPORT_CAPTION_DISCLAIMER) and len(caption) <= bot.TELEGRAM_CAPTION_BUDGET
 
 
+def test_h1_caption_formats_unavailable_profit_and_preserves_interim_ranking(snapshot_root):
+    block = _block(snapshot_root)
+    block["expected_profit_per_lot"] = None
+    caption = bot.report_caption(bot.MODE_H1, STOCK, _selected_payload(preopen_h1=block))
+    assert "預估收盤報酬 " in caption and "%；每張預估獲利（元）未提供" in caption
+    assert len(caption) <= bot.TELEGRAM_CAPTION_BUDGET
+
+    block["ranking_policy"] = "expected_return_desc_v1"
+    block.pop("expected_profit_per_lot")
+    interim = bot.report_caption(bot.MODE_H1, STOCK, _selected_payload(preopen_h1=block))
+    assert "預估漲幅%名次" in interim and "每張預估獲利" not in interim
+    assert _disclosure_line(interim) == V1_RETURN_RANK_DISCLOSURE_LINE
+
+
 @pytest.mark.parametrize("status,expected", [
-    ("missing", "前一晚美股收漲（建議日）；前一晚美股收盤缺漏（以缺值推論，準確度可能下降）"),
-    ("holiday", "前一晚美股收漲（建議日）；前一晚美股休市"),
+    ("missing", "前一晚美股收漲；前一晚美股收盤缺漏（以缺值推論，準確度可能下降）"),
+    ("holiday", "前一晚美股收漲；前一晚美股休市"),
 ])
 def test_h1_caption_keeps_the_us_overnight_status_unless_it_is_ok(snapshot_root, status, expected):
     """美股收盤已納入（ok）是常態不另寫；缺漏、休市照列，「準確度可能下降」的警示不可少。"""
@@ -174,16 +197,27 @@ def test_selected_h1_caption_used_and_fallback(snapshot_root):
     block = _block(snapshot_root, label=preopen.SELECTED_BASE_LABEL, gate=False)
     caption = bot.report_caption(bot.MODE_H1, STOCK, _selected_payload(preopen_h1=block))
     assert caption.splitlines()[0] == "2330 台積電｜第1交易日收盤估計（開盤前版）"
-    assert "前一晚美股未收漲（非建議日）" in caption
+    assert "前一晚美股未收漲" in caption
     assert "C0 基準備援（選定模型）：上漲機率 61.23%；預估報酬 +1.23%" in caption
     _assert_disclosure(caption)
     assert len(caption) <= bot.TELEGRAM_CAPTION_BUDGET
-    stale = _block(snapshot_root, signal="2026-10-17", label=preopen.SELECTED_BASE_LABEL)
-    caption = bot.report_caption(bot.MODE_H1, STOCK, _selected_payload(preopen_h1=stale))
+    future = _block(snapshot_root, signal="2026-10-17", label=preopen.SELECTED_BASE_LABEL)
+    caption = bot.report_caption(bot.MODE_H1, STOCK, _selected_payload(preopen_h1=future))
     lines = caption.splitlines()
     assert lines[0] == "2330 台積電｜第1交易日收盤估計"
     assert lines[1] == "開盤前版不可用（preopen_future_signal：開盤前版快照的訊號日晚於本次分析資料日），本次 H1 改用 C0 基準，單股已啟用選定模型"
     assert "上漲機率：61.23%；預估報酬：+1.23%" in caption
+
+
+def test_selected_h1_caption_with_stale_snapshot_uses_fallback(snapshot_root):
+    block = _block(snapshot_root, expected="2026-10-19", label=preopen.SELECTED_BASE_LABEL)
+    assert block["status"] == "fallback" and block["reason"] == "preopen_stale"
+    payload = _selected_payload(asof="2026-10-19", target_session_date="2026-10-20",
+                                generated_at="2026-10-20T00:30:00+00:00", preopen_h1=block)
+    caption = bot.report_caption(bot.MODE_H1, STOCK, payload)
+    assert "preopen_stale：" + preopen.REASON_ZH["preopen_stale"] in caption
+    assert "上漲機率：61.23%；預估報酬：+1.23%" in caption
+    assert "沿用較舊快照" not in caption and "揭露：" not in caption
 
 
 def test_no_estimate_h1_caption_with_preopen_row(snapshot_root):
@@ -251,7 +285,7 @@ def test_h1_caption_shows_chip_freshness_note_only_when_present(snapshot_root):
     block = preopen.build_h1_block({"stock_id": "2330", "market": "TWSE"}, "2026-10-16", base_label=preopen.C0_BASE_LABEL)
     caption = bot.report_caption(bot.MODE_H1, STOCK, _c0_payload(preopen_h1=block, h1_display_source="preopen"))
     lines = caption.splitlines()
-    us_line = lines.index("前一晚美股收漲（建議日）")  # 美股收盤已納入（ok）時只寫漲跌
+    us_line = lines.index("前一晚美股收漲")  # 美股收盤已納入（ok）時只寫漲跌
     assert lines[us_line + 1] == "t 日籌碼未更新：融資券最新到 20261015（以舊值推論，準確度可能下降）"
     for field in ("calendar_note_zh", "ledger_note_zh"):
         assert block[field] and block[field] == block["meta"][field]
@@ -285,12 +319,12 @@ WITH_AND_WITHOUT_REMINDER = pytest.mark.parametrize("base_target", ["2026-10-20"
 
 
 def _older_block(snapshot_root, base_target, label=preopen.C0_BASE_LABEL):
-    write_fixture(snapshot_root, signal_date="2026-10-16", target_date="2026-10-19")
-    block = preopen.build_h1_block({"stock_id": "2330", "market": "TWSE"}, "2026-10-19", base_label=label,
-                                   base_target_date=base_target)
-    # 封存區塊的原文不變，只在 caption 顯示時改寫
-    assert block["status"] == "used" and block["snapshot_note_zh"] == OLDER_SNAPSHOT_NOTE
-    assert block["target_note_zh"] == (DATE_REMINDER if base_target else None)
+    # 舊封存報告曾可沿用舊訊號；用同日的真實測試區塊還原舊格式，不以現行 stale 規則建立 used。
+    block = _block(snapshot_root, label=label)
+    assert block["status"] == "used" and block["signal_date"] == "2026-10-16"
+    block.update(expected_signal_date="2026-10-19", snapshot_note_zh=OLDER_SNAPSHOT_NOTE,
+                 base_target_date=base_target, target_date_consistent=False if base_target else None,
+                 target_note_zh=DATE_REMINDER if base_target else None)
     return block
 
 
@@ -380,11 +414,19 @@ def test_disclosure_table_is_keyed_by_recipe_name():
 @pytest.mark.parametrize("where,recipe", [(None, None), ("meta", None), ("meta", V1_RECIPE),
                                           ("disclosure", "h1pre_final_nogc_xs"), ("disclosure", V1_RECIPE)])
 def test_v1_disclosure_is_unchanged_without_or_with_v1_recipe(snapshot_root, where, recipe):
-    """沒有 recipe 欄位（或為 null）的舊快照與明確 v1 快照：揭露行與改版前逐字相同（數字仍取自封存區塊）。"""
+    """沒有排名政策的既有 v1 報告仍顯示封存的機率名次與揭露。"""
     block = _without_recipe(_block(snapshot_root)) if where is None else _with_recipe(_block(snapshot_root), recipe, where)
+    block.pop("ranking_policy")
+    block["meta"].pop("ranking_policy")
+    block["rank"] = int(block["row"]["rank"])
+    block["rank_tradable"] = int(block["row"]["rank_tradable"])
+    block["gate_us_up_zh"] = "前一晚美股收漲（建議日）"
     for payload in (_c0_payload(preopen_h1=block, h1_display_source="preopen"), _selected_payload(preopen_h1=block)):
         caption = bot.report_caption(bot.MODE_H1, STOCK, payload)
         assert _disclosure_line(caption) == V1_DISCLOSURE_LINE
+        assert any(line.startswith(f"名次：全市場 {block['rank']}/") for line in caption.splitlines())
+        assert "預估漲幅%名次" not in caption and "每張預估獲利" not in caption
+        assert "前一晚美股收漲（建議日）" in caption
         assert "不顯示保留期驗證數字" not in caption and len(caption) <= bot.TELEGRAM_CAPTION_BUDGET
 
 
@@ -423,7 +465,7 @@ def test_meta_recipe_wins_over_disclosure_recipe(snapshot_root):
     block = _with_recipe(_block(snapshot_root), V1_RECIPE)
     block["disclosure"]["recipe"] = V2_RECIPE
     caption = bot.report_caption(bot.MODE_H1, STOCK, _c0_payload(preopen_h1=block))
-    assert _disclosure_line(caption) == V1_DISCLOSURE_LINE
+    assert _disclosure_line(caption) == V1_REPORT_RANK_DISCLOSURE_LINE + block["profit_note"]
 
 
 @pytest.mark.parametrize("where,recipe,shown", [
@@ -446,7 +488,8 @@ def test_unknown_recipe_shows_neutral_text_with_the_name(snapshot_root, where, r
         caption = bot.report_caption(bot.MODE_H1, STOCK, payload)
         assert _disclosure_line(caption) == (
             "揭露：預測下一交易日收盤相對訊號日收盤的方向；"
-            f"開盤前版配方「{shown}」未知，不顯示保留期驗證數字；命中率不代表交易獲利。")
+            f"開盤前版配方「{shown}」未知，不顯示保留期驗證數字；命中率不代表交易獲利。"
+            f"本榜未另回測。{block['profit_note']}")
         for number in ("方向準確率", "AUC", "Top10命中", "隔日開盤買進", "為負", "59.0%", "60.0%"):
             assert number not in _disclosure_line(caption), number
         assert caption.endswith(bot.REPORT_CAPTION_DISCLAIMER) and len(caption) <= bot.TELEGRAM_CAPTION_BUDGET
@@ -495,11 +538,14 @@ def test_end_to_end_manifest_recipe_through_single_stock_block(snapshot_root, re
     for payload in (_c0_payload(preopen_h1=block, h1_display_source="preopen"), _selected_payload(preopen_h1=block)):
         caption = bot.report_caption(bot.MODE_H1, STOCK, payload)
         if kind == "v1":
-            assert _disclosure_line(caption) == V1_DISCLOSURE_LINE
+            assert _disclosure_line(caption) == V1_REPORT_RANK_DISCLOSURE_LINE + block["profit_note"]
         elif kind == "v2":
             _assert_v2_disclosure(caption)
         else:
-            assert _disclosure_line(caption).endswith("開盤前版配方「h1pre_v3_future」未知，不顯示保留期驗證數字；命中率不代表交易獲利。")
+            assert _disclosure_line(caption).endswith(
+                "開盤前版配方「h1pre_v3_future」未知，不顯示保留期驗證數字；命中率不代表交易獲利。"
+                f"本榜未另回測。{block['profit_note']}"
+            )
         assert caption.endswith(bot.REPORT_CAPTION_DISCLAIMER) and len(caption) <= bot.TELEGRAM_CAPTION_BUDGET
 
 
