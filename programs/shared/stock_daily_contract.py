@@ -1562,17 +1562,17 @@ def _load_c0_published_panel(stock_ids=None, *, context_or_sources=None, consume
     panel = pd.concat(kept, ignore_index=True)
     # Compare vintages once across the retained pairs; single-series checks cannot
     # identify a stock whose latest observed batch is older than another stock's.
-    stamp_values = panel["_shared_collected_at"].astype(str)
-    distinct_stamps = sorted(stamp_values.unique())
-    latest_stamp = distinct_stamps[-1]
-    if len(distinct_stamps) > quality.MAX_STAMP_VALUES:
+    stamp_values, collected, invalid_stamps = _price_collection_time(panel["_shared_collected_at"])
+    distinct_count = panel["_shared_collected_at"].astype(str).nunique()
+    if distinct_count > quality.MAX_STAMP_VALUES:
+        earliest = stamp_values.min()
         drift.note("price_series_stamp_values_exceed_expected", recorded=quality.MAX_STAMP_VALUES,
-            actual=len(distinct_stamps), detail={"latest": latest_stamp, "earliest": distinct_stamps[0]})
+            actual=distinct_count, detail={"latest": collected, "earliest": None if pd.isna(earliest) else earliest.isoformat()})
     pair_stamps = stamp_values.groupby([panel["stock_id"], panel["market"]], sort=False).max()
-    older_pairs = pair_stamps.index[pair_stamps.to_numpy() < latest_stamp]
+    older_pairs = pair_stamps.index[pair_stamps.lt(stamp_values.max())]
     if len(older_pairs):
-        examples = [[stock, str(pair_stamps.loc[(stock, market)])] for stock, market in list(older_pairs)[:12]]
-        drift.note("price_series_vintage_stale", recorded=latest_stamp, actual=len(older_pairs),
+        examples = [[stock, pair_stamps.loc[(stock, market)].isoformat()] for stock, market in list(older_pairs)[:12]]
+        drift.note("price_series_vintage_stale", recorded=collected, actual=len(older_pairs),
             detail={"examples": examples, "stock_market_pairs": [list(pair) for pair in list(older_pairs)[:12]]})
     # scope["asof"] is the latest analysed day among the markets of the eligible
     # stocks; each market's own day is scope["asof_by_market"][market].  With one
@@ -1611,12 +1611,9 @@ def _load_c0_published_panel(stock_ids=None, *, context_or_sources=None, consume
         counts = {market: sum(1 for _, value in valid_pairs if value == market) for market in eligible_markets}
         drift.note("market_asof_differs_per_market_inference", recorded=result_asof, actual=copy.deepcopy(eligible_asof),
             detail={"stocks_by_market": counts, "analysis": "each_market_own_asof_and_exact_253_session_window"})
-    collected = None
-    try:
-        stamps = pd.to_datetime(panel["_shared_collected_at"], utc=True, errors="coerce").dropna()
-        collected = stamps.max().isoformat() if len(stamps) else None
-    except (TypeError, ValueError):
-        collected = None
+    if invalid_stamps:
+        drift.note("price_collection_time_incomplete", actual=invalid_stamps,
+                   detail={"rows": len(panel), "scope": "eligible_price_panel"})
     result = {"panel": panel, "market_sessions": {market: axes[market] for _, market in valid_pairs},
         "forward_market_sessions": copy.deepcopy(axes), "asof_by_market": copy.deepcopy(market_asof_by_market),
         "evidence": evidence, "policy_binding": copy.deepcopy(active["policy_binding"]), "source_binding": source_binding,
@@ -1631,6 +1628,14 @@ def _load_c0_published_panel(stock_ids=None, *, context_or_sources=None, consume
         price_max_date=maximum, price_collected_at_max=collected, requested_asof=requested_asof,
         labels=drift.labels, model=active)
     return result
+
+
+def _price_collection_time(values):
+    """Parse timestamps independently of fractional precision and partition order."""
+    import pandas as pd
+    stamps = pd.to_datetime(values, format="ISO8601", utc=True, errors="coerce")
+    latest = stamps.max()
+    return stamps, (None if pd.isna(latest) else latest.isoformat()), int(stamps.isna().sum())
 
 
 def panel_by_market(scope):
