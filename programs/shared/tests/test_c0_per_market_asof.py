@@ -436,15 +436,34 @@ def test_18month_scope_and_calendar_read_with_last_253_session_view(tmp_path, mo
     for (stock, market), days in _windows(lagging).items():
         assert days == _scope_sessions(D_INDEX if market == "TWSE" else D_INDEX - 1)
     assert not (lagging["panel"]["adjusted_close"] == POISON).any()
-    # Insufficiency is per stock: a hole inside the last 253 sessions excludes only
-    # that stock; a hole only in the earlier acquisition months does not.
+    # The current reader retains incomplete histories, but never classifies them
+    # as complete or invents a price. A hole before the window has no effect.
     early_hole = DATES[D_INDEX - ACQUISITION_SESSIONS + 5]
     late_hole = DATES[D_INDEX - 10]
     partial = _load_panel(tmp_path, monkeypatch, new, tpex_index=D_INDEX - 1,
                           drop=[("2222", early_hole), ("4444", late_hole)])
-    assert [item["stock_id"] for item in partial["coverage"]["excluded"]] == ["4444"]
-    assert sorted(stock for stock, _ in _windows(partial)) == ["1111", "2222", "3333"]
+    assert partial["coverage"]["excluded"] == []
+    assessment = {r["stock_id"]: r for r in partial["data_quality_assessments"]}
+    assert sorted(s for s, row in assessment.items() if row["status"] == "complete") == ["1111", "2222", "3333"]
+    affected = assessment["4444"]
+    assert affected["status"] == "partial" and affected["observed_sessions"] == 252
+    assert affected["expected_sessions"] == 253 and affected["missing_sessions"] == 1
+    assert "latest_exact_253_market_sessions_incomplete" in affected["reason_codes"]
+    assert affected["notes"] and not affected["imputed_features"]
+    expected = _windows(lagging)
+    expected["4444", "TPEX"].remove(late_hole)
+    assert _windows(partial) == expected
     assert _windows(partial)[("2222", "TWSE")] == _scope_sessions(D_INDEX)
+
+
+def test_collection_clock_is_utc_ordered_across_precisions_offsets_and_bad_values():
+    values = ["2026-10-09T00:35:36+00:00", "2026-12-24T01:28:24.376498+08:00",
+              "2026-12-23T17:28:50.294402Z", None, "not-a-time"]
+    for ordered in (values, values[::-1]):
+        parsed, last, invalid = contract._price_collection_time(pd.Series(ordered))
+        assert invalid == 2 and parsed.notna().sum() == 3
+        assert last == "2026-12-23T17:28:50.294402+00:00"
+    assert contract._price_collection_time(pd.Series([None, "bad"]))[1:] == (None, 2)
 
 
 def test_current_stock_history_selector_preserves_legacy_pair_selectors():
